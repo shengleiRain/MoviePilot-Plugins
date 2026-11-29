@@ -12,6 +12,41 @@ AV_KEYWORD_RE = re.compile(r"^[A-Z0-9]{2,12}(?:-[A-Z0-9]{1,12})*-[0-9]{2,9}$")
 DEFAULT_API_BASE_URL = "https://api.m-team.cc/api"
 MAX_KEYWORD_LENGTH = 100
 
+# 资源类型：每类有独立的 M-Team 搜索范围和下载目录。key 同时是插件 API 的
+# ``type`` 取值和配置键后缀（``save_path_<key>``）。
+#
+# 分类 ID 取自 M-Team 的 torrent/categoryList 接口（2026-11 实测）：
+# - 成人区走 ``mode=adult``，空分类表示整个成人区；
+# - 「Music」大类（110）下只有 434（无损音乐）和 406（演唱/MV）两个子类。
+#   演唱会和 MV 是视频，不应落进音乐目录，所以「音乐」只取 434。
+RESOURCE_TYPES: Tuple[Dict[str, Any], ...] = (
+    {
+        "key": "av",
+        "name": "成人",
+        "search_label": "成人区",
+        "mode": "adult",
+        "categories": (),
+    },
+    {
+        "key": "music",
+        "name": "音乐",
+        "search_label": "音乐区",
+        "mode": "normal",
+        "categories": ("434",),
+    },
+    {
+        "key": "other",
+        "name": "其他",
+        "search_label": "全部分类",
+        "mode": "normal",
+        "categories": (),
+    },
+)
+RESOURCE_TYPES_BY_KEY: Dict[str, Dict[str, Any]] = {
+    spec["key"]: spec for spec in RESOURCE_TYPES
+}
+DEFAULT_RESOURCE_TYPE = "av"
+
 
 # 常用简体字/异体字 -> 日文新字体/常用汉字映射，长尾未录入女优自动字形对齐
 KANJI_SIMPLIFIED_TO_JAPANESE: Dict[str, str] = {
@@ -216,7 +251,7 @@ def normalize_search_keyword(value: str) -> Tuple[str, bool]:
 
     text = str(value or "").strip()
     if not text:
-        raise ValueError("请输入搜索关键词，例如番号 PRED-879")
+        raise ValueError("请输入搜索关键词")
     compact = re.sub(r"[\s._]+", "-", text).upper()
     compact = re.sub(r"-+", "-", compact)
     if AV_KEYWORD_RE.fullmatch(compact):
@@ -225,6 +260,49 @@ def normalize_search_keyword(value: str) -> Tuple[str, bool]:
     if len(free) > MAX_KEYWORD_LENGTH:
         raise ValueError(f"搜索关键词过长（最多 {MAX_KEYWORD_LENGTH} 字符）")
     return free, False
+
+
+def normalize_free_keyword(value: str) -> str:
+    """Collapse whitespace of a free keyword without AV-number rewriting.
+
+    Used for resource types whose keywords are plain text (an artist, an
+    album): the text must reach M-Team as typed instead of being upper-cased
+    or having separators rewritten by the AV-number normalizer.
+    """
+
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not text:
+        raise ValueError("请输入搜索关键词")
+    if len(text) > MAX_KEYWORD_LENGTH:
+        raise ValueError(f"搜索关键词过长（最多 {MAX_KEYWORD_LENGTH} 字符）")
+    return text
+
+
+def resource_type_key(value: Any) -> str:
+    """Return a known resource type key; ``None`` or empty means the default."""
+
+    key = str(value or "").strip().lower() or DEFAULT_RESOURCE_TYPE
+    if key not in RESOURCE_TYPES_BY_KEY:
+        raise ValueError(f"type 必须是 {'/'.join(RESOURCE_TYPES_BY_KEY)} 之一")
+    return key
+
+
+def resource_type_spec(type_key: str) -> Dict[str, Any]:
+    """Return the search scope definition of a resource type key."""
+
+    return RESOURCE_TYPES_BY_KEY[type_key]
+
+
+def resource_type_name(type_key: str) -> str:
+    """Return the display name of a resource type key."""
+
+    return str(RESOURCE_TYPES_BY_KEY[type_key]["name"])
+
+
+def save_path_config_key(type_key: str) -> str:
+    """Return the plugin config key holding a resource type's download path."""
+
+    return f"save_path_{type_key}"
 
 
 def convert_simplified_to_japanese_kanji(text: str) -> str:
@@ -284,14 +362,27 @@ def expand_search_keywords(value: str) -> List[str]:
     return results
 
 
-def build_search_payload(keyword: str, page: int, page_size: int) -> Dict[str, Any]:
-    """Build the M-Team adult-mode request body."""
+def build_search_payload(
+    keyword: str,
+    page: int,
+    page_size: int,
+    type_key: str = DEFAULT_RESOURCE_TYPE,
+) -> Dict[str, Any]:
+    """Build the M-Team search body scoped to one resource type.
 
-    normalized, _is_av_number = normalize_search_keyword(keyword)
+    The default type keeps the original three-argument call shape searching
+    the whole adult area.
+    """
+
+    if type_key == DEFAULT_RESOURCE_TYPE:
+        normalized, _is_av_number = normalize_search_keyword(keyword)
+    else:
+        normalized = normalize_free_keyword(keyword)
+    spec = resource_type_spec(type_key)
     return {
         "keyword": normalized,
-        "mode": "adult",
-        "categories": [],
+        "mode": spec["mode"],
+        "categories": list(spec["categories"]),
         "pageNumber": int(page),
         "pageSize": int(page_size),
         "visible": 1,

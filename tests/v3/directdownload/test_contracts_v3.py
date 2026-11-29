@@ -1,4 +1,4 @@
-"""Pure contract tests for the MoviePilot V3 M-Team adult plugin."""
+"""Pure contract tests for the MoviePilot V3 direct-download plugin."""
 
 import base64
 import importlib.util
@@ -8,13 +8,13 @@ from pathlib import Path
 import pytest
 
 _PLUGIN_DIR = (
-    Path(__file__).resolve().parents[3] / "plugins.v3" / "mteamadultsearch"
+    Path(__file__).resolve().parents[3] / "plugins.v3" / "directdownload"
 )
 
 
 def _load_contracts():
     spec = importlib.util.spec_from_file_location(
-        "mteamadultsearch_contracts_v3", _PLUGIN_DIR / "contracts.py"
+        "directdownload_contracts_v3", _PLUGIN_DIR / "contracts.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -55,6 +55,62 @@ def test_builds_mteam_adult_search_payload():
         "pageSize": 100,
         "visible": 1,
     }
+
+
+# ---- resource types -------------------------------------------------------
+
+
+def test_resource_types_cover_three_scopes():
+    assert [spec["key"] for spec in contracts.RESOURCE_TYPES] == ["av", "music", "other"]
+    assert contracts.DEFAULT_RESOURCE_TYPE == "av"
+    music = contracts.resource_type_spec("music")
+    assert music["mode"] == "normal"
+    # Only the lossless-music category; concerts and MVs are video.
+    assert music["categories"] == ("434",)
+    assert contracts.resource_type_spec("other")["categories"] == ()
+    assert contracts.resource_type_name("music") == "音乐"
+
+
+def test_resource_type_key_normalizes_and_rejects_unknown_values():
+    assert contracts.resource_type_key(None) == "av"
+    assert contracts.resource_type_key("") == "av"
+    assert contracts.resource_type_key(" MUSIC ") == "music"
+    with pytest.raises(ValueError):
+        contracts.resource_type_key("movie")
+
+
+def test_builds_music_search_payload_with_category_filter():
+    payload = contracts.build_search_payload("周杰伦 太阳之子", 2, 50, "music")
+    assert payload == {
+        "keyword": "周杰伦 太阳之子",
+        "mode": "normal",
+        "categories": ["434"],
+        "pageNumber": 2,
+        "pageSize": 50,
+        "visible": 1,
+    }
+
+
+def test_music_payload_does_not_rewrite_av_number_like_keywords():
+    # The same text is an AV number to the adult scope and plain text to music.
+    assert contracts.build_search_payload("abc 123", 1, 100)["keyword"] == "ABC-123"
+    assert (
+        contracts.build_search_payload("abc 123", 1, 100, "music")["keyword"]
+        == "abc 123"
+    )
+
+
+def test_free_keyword_collapses_whitespace_only():
+    assert contracts.normalize_free_keyword("  abc\n 123 ") == "abc 123"
+    with pytest.raises(ValueError):
+        contracts.normalize_free_keyword("   ")
+
+
+def test_save_path_config_key_matches_type_key():
+    assert contracts.save_path_config_key("music") == "save_path_music"
+    assert [
+        contracts.save_path_config_key(spec["key"]) for spec in contracts.RESOURCE_TYPES
+    ] == ["save_path_av", "save_path_music", "save_path_other"]
 
 
 def test_builds_moviepilot_credential_enclosure():

@@ -1,21 +1,16 @@
 {
-  "MTeamAdultSearch": {
-    "name": "M-Team 成人区番号搜索",
-    "description": "为 MoviePilot V3 提供独立的 M-Team 成人区番号搜索，不修改内置的正常影片搜索。",
-    "labels": "资源搜索,M-Team,AV",
-    "version": "2.3.0",
+  "DirectDownload": {
+    "name": "免识别下载",
+    "description": "搜索 M-Team 指定类型的资源并跳过媒体识别直接提交 MoviePilot 下载；成人、音乐、其他三类可分别设置下载目录。由「M-Team 成人区番号搜索」改名而来。",
+    "labels": "资源搜索,M-Team,下载",
+    "version": "2.0.0",
     "icon": "Moviepilot_A.png",
     "author": "PrivateFilm",
     "level": 2,
     "system_version": ">=3.0.0",
     "release": true,
     "history": {
-      "v2.3.0": "同步 V2：新增女优中日别名与简繁汉字自动对齐，支持改名女优多阶段艺名聚合搜索与全局去重。",
-      "v2.2.0": "同步 V2：修复下载上下文媒体类型、增加支持站点选择与 /sites 接口、严格站点校验和确定失败重试。",
-      "v2.1.0": "去掉站点 ID 配置（自动绑定 M-Team 站点）；表单改为栅格布局并增加提交通知开关；搜索支持多页聚合、排序与免费过滤、自由关键词和短缓存限速；错误响应改用标准 HTTP 状态码与错误码；新增提交历史展示。",
-      "v2.0.0": "适配 MoviePilot V3：SDK 导入（app.sdk.media / app.sdk.network）、模块级 validate_download_save_path，插件 API 契约与 V2 版保持一致。",
-      "v1.1.0": "增加 V2 设置页、下载目录选择、目录校验和安装说明。",
-      "v1.0.0": "初始版本：M-Team 成人区番号搜索与 MoviePilot 下载链路。"
+      "v2.0.0": "同步 V2：由「M-Team 成人区番号搜索」（2.3.0）改名并泛化：支持成人、音乐、其他三类资源的不经识别下载，每类可单独设置下载目录；/search 新增 type 参数（缺省仍为成人），新增 /types 接口。成人类型的搜索与提交行为与原插件一致，需重新安装并选择下载目录。"
     }
   }
 }

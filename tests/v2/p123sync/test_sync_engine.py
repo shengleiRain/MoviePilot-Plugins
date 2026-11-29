@@ -1,7 +1,7 @@
 """Unit tests for the p123sync engine (pure planning + fake-client runs).
 
 The engine module is loaded standalone (no MoviePilot runtime, no p123client
-dependency) via importlib, mirroring the mteamadultsearch test style.
+dependency) via importlib, mirroring the directdownload test style.
 """
 
 from __future__ import annotations

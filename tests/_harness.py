@@ -136,17 +136,32 @@ DOWNLOAD_DIRS = [
     SimpleNamespace(
         download_path="/downloads/av",
         storage="local",
-        name="AV 目录",
+        name="成人目录",
         media_type=None,
         media_category=None,
-    )
+    ),
+    SimpleNamespace(
+        download_path="/downloads/music",
+        storage="local",
+        name="音乐目录",
+        media_type=None,
+        media_category=None,
+    ),
+    SimpleNamespace(
+        download_path="/downloads/other",
+        storage="local",
+        name="其他目录",
+        media_type=None,
+        media_category=None,
+    ),
 ]
-ALLOWED_SAVE_PATHS = {"/downloads/av", "local:/downloads/av"}
+ALLOWED_SAVE_PATHS = {"/downloads/av", "/downloads/music", "/downloads/other"}
 
 
 def validate_download_save_path(save_path: str) -> str:
-    if save_path in ALLOWED_SAVE_PATHS:
-        return "/downloads/av"
+    for allowed in sorted(ALLOWED_SAVE_PATHS):
+        if save_path in (allowed, f"local:{allowed}"):
+            return allowed
     raise ValueError("保存路径不在允许的下载目录范围内")
 
 
@@ -288,9 +303,9 @@ def load_plugin(generation: str):
 
     if generation not in _PLUGIN_CACHE:
         _install(generation)
-        plugin_dir = REPO_ROOT / f"plugins.{generation}" / "mteamadultsearch"
+        plugin_dir = REPO_ROOT / f"plugins.{generation}" / "directdownload"
         spec = importlib.util.spec_from_file_location(
-            f"_hosted_mteamadultsearch_{generation}",
+            f"_hosted_directdownload_{generation}",
             plugin_dir / "__init__.py",
             submodule_search_locations=[str(plugin_dir)],
         )
@@ -310,10 +325,11 @@ def reset(module) -> None:
     RequestUtils.responses.clear()
     DownloadChain.calls.clear()
     DownloadChain.next_download_id = "dl-hash-1"
-    plugin_class = module.MTeamAdultSearch
+    plugin_class = module.DirectDownload
     plugin_class._sessions.clear()
     plugin_class._search_cache.clear()
     plugin_class._last_upstream_at = 0.0
+    plugin_class._save_path_errors.clear()
     # Keep the upstream throttle from sleeping between test calls.
     module.MIN_REQUEST_INTERVAL_SECONDS = 0.0
 
@@ -350,10 +366,10 @@ def make_row(
 
 
 def make_plugin(module, config=None):
-    instance = module.MTeamAdultSearch()
+    instance = module.DirectDownload()
     instance.init_plugin({"enabled": True, **(config or {})})
     return instance
 
 
 def expire_session(module, search_id, seconds=15 * 60 + 60):
-    module.MTeamAdultSearch._sessions[search_id].created_at = time.time() - seconds
+    module.DirectDownload._sessions[search_id].created_at = time.time() - seconds

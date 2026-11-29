@@ -114,7 +114,7 @@ def test_search_cache_prevents_repeat_upstream_calls(env):
     assert len(harness.RequestUtils.calls) == 1
     assert first.search_id != second.search_id
     assert [a.id for a in first.items] != [] and len(second.items) == 1
-    assert "site-api-key" not in repr(module.MTeamAdultSearch._search_cache)
+    assert "site-api-key" not in repr(module.DirectDownload._search_cache)
 
 
 def test_free_keyword_search(env):
@@ -185,12 +185,14 @@ def test_submit_creates_download_history_and_notification(env):
     assert result.download_id == "dl-hash-1"
     assert result.title == "TARGET"
     assert harness.DownloadChain.calls[0]["save_path"] is None
-    assert harness.DownloadChain.calls[0]["source"] == "MTeamAdultSearch"
+    assert harness.DownloadChain.calls[0]["source"] == "DirectDownload"
     history = plugin.get_data("submission_history")
     assert history[0]["title"] == "TARGET"
     assert history[0]["download_id"] == "dl-hash-1"
+    assert history[0]["type"] == "av"
     assert len(plugin.messages) == 1
     assert plugin.messages[0]["mtype"] == "插件消息"
+    assert plugin.messages[0]["title"] == "免识别下载任务已提交"
     assert "TARGET" in plugin.messages[0]["text"]
 
 
@@ -251,7 +253,7 @@ def test_submit_expired_session(env):
 
 def test_submit_rejects_invalid_save_path_without_consuming(env):
     module, plugin = env
-    plugin = harness.make_plugin(module, {"save_path": "/not/allowed"})
+    plugin = harness.make_plugin(module, {"save_path_av": "/not/allowed"})
     _queue_search(harness.mteam_body([harness.make_row(7)], total=1))
     response = plugin.search(module.SearchRequest(keyword="PRED-879"))
 
@@ -265,13 +267,13 @@ def test_submit_rejects_invalid_save_path_without_consuming(env):
     assert error.value.status_code == 400
     assert "[invalid_save_path]" in error.value.detail
     # The candidate is not consumed by the rejected submit.
-    session = module.MTeamAdultSearch._sessions[response.search_id]
+    session = module.DirectDownload._sessions[response.search_id]
     assert response.items[0].id in session.candidates
 
 
 def test_submit_with_configured_save_path(env):
     module, _ = env
-    plugin = harness.make_plugin(module, {"save_path": "/downloads/av"})
+    plugin = harness.make_plugin(module, {"save_path_av": "/downloads/av"})
     _queue_search(harness.mteam_body([harness.make_row(7)], total=1))
     response = plugin.search(module.SearchRequest(keyword="PRED-879"))
 
@@ -338,9 +340,11 @@ def test_configured_unsupported_site_is_rejected(env):
 def test_paths_lists_configured_dirs(env):
     module, plugin = env
     result = plugin.paths()
-    assert len(result) == 1
-    assert result[0].save_path == "local:/downloads/av"
-    assert result[0].name == "AV 目录"
+    assert [(item.name, item.save_path) for item in result] == [
+        ("成人目录", "local:/downloads/av"),
+        ("音乐目录", "local:/downloads/music"),
+        ("其他目录", "local:/downloads/other"),
+    ]
 
 
 def test_site_auto_binding_ignores_legacy_site_id(env):
@@ -354,3 +358,274 @@ def test_site_auto_binding_ignores_legacy_site_id(env):
     assert response.items[0].site_name == "M-Team"
     upstream = harness.RequestUtils.calls[0]
     assert upstream["json"]["keyword"] == "PRED-879"
+
+
+# ---- resource types -------------------------------------------------------
+
+
+def test_search_without_type_keeps_the_adult_scope(env):
+    module, plugin = env
+    _queue_search(harness.mteam_body([harness.make_row(1)], total=1))
+
+    response = plugin.search(module.SearchRequest(keyword="PRED-879"))
+
+    # A caller predating resource types must keep the AV behaviour untouched.
+    assert response.type == "av"
+    assert response.is_av_number is True
+    assert harness.RequestUtils.calls[0]["json"] == {
+        "keyword": "PRED-879",
+        "mode": "adult",
+        "categories": [],
+        "pageNumber": 1,
+        "pageSize": 100,
+        "visible": 1,
+    }
+
+
+def test_music_search_is_scoped_to_the_music_category(env):
+    module, plugin = env
+    _queue_search(harness.mteam_body([harness.make_row(1)], total=1))
+
+    response = plugin.search(module.SearchRequest(keyword="周杰伦", type="music"))
+
+    assert response.type == "music"
+    assert response.is_av_number is False
+    upstream = harness.RequestUtils.calls[0]["json"]
+    assert upstream["mode"] == "normal"
+    assert upstream["categories"] == ["434"]
+    assert upstream["keyword"] == "周杰伦"
+
+
+def test_other_search_covers_every_normal_category(env):
+    module, plugin = env
+    _queue_search(harness.mteam_body([harness.make_row(1)], total=1))
+
+    response = plugin.search(module.SearchRequest(keyword="演唱会", type="other"))
+
+    assert response.type == "other"
+    upstream = harness.RequestUtils.calls[0]["json"]
+    assert upstream["mode"] == "normal"
+    assert upstream["categories"] == []
+
+
+def test_music_keyword_is_sent_as_typed(env):
+    module, plugin = env
+    _queue_search(harness.mteam_body([harness.make_row(1)], total=1))
+
+    response = plugin.search(module.SearchRequest(keyword=" abc  123 ", type="music"))
+
+    # No AV-number rewriting (case, separators) and no alias expansion.
+    assert response.keyword == "abc 123"
+    assert response.is_av_number is False
+    assert harness.RequestUtils.calls[0]["json"]["keyword"] == "abc 123"
+
+
+def test_type_is_normalized_and_rejects_unknown_values(env):
+    module, plugin = env
+    _queue_search(
+        harness.mteam_body([harness.make_row(1)], total=1),
+        harness.mteam_body([harness.make_row(1)], total=1),
+    )
+
+    assert plugin.search(module.SearchRequest(keyword="x", type="")).type == "av"
+    assert plugin.search(module.SearchRequest(keyword="x", type=" MUSIC ")).type == "music"
+
+    with pytest.raises(harness.HTTPException) as error:
+        plugin.search(module.SearchRequest(keyword="x", type="movie"))
+    assert error.value.status_code == 400
+    assert "[invalid_type]" in error.value.detail
+    # The rejected request never reached M-Team.
+    assert len(harness.RequestUtils.calls) == 2
+
+
+def test_empty_music_keyword_is_rejected(env):
+    module, plugin = env
+    with pytest.raises(harness.HTTPException) as error:
+        plugin.search(module.SearchRequest(keyword="   ", type="music"))
+    assert error.value.status_code == 400
+    assert "[invalid_keyword]" in error.value.detail
+
+
+def test_search_cache_is_partitioned_by_type(env):
+    module, plugin = env
+    _queue_search(
+        harness.mteam_body([harness.make_row(1)], total=1),
+        harness.mteam_body([harness.make_row(1)], total=1),
+    )
+
+    plugin.search(module.SearchRequest(keyword="PRED-879", type="av"))
+    plugin.search(module.SearchRequest(keyword="PRED-879", type="other"))
+
+    # The same keyword in another scope must not reuse the cached adult rows.
+    assert len(harness.RequestUtils.calls) == 2
+    assert [call["json"]["mode"] for call in harness.RequestUtils.calls] == [
+        "adult",
+        "normal",
+    ]
+
+
+def test_submit_downloads_into_the_directory_of_the_searched_type(env):
+    module, _ = env
+    plugin = harness.make_plugin(
+        module, {"save_path_av": "/downloads/av", "save_path_music": "/downloads/music"}
+    )
+    _queue_search(harness.mteam_body([harness.make_row(7, name="ALBUM")], total=1))
+    response = plugin.search(module.SearchRequest(keyword="周杰伦", type="music"))
+
+    result = plugin.submit(
+        module.SubmitRequest(
+            search_id=response.search_id, candidate_id=response.items[0].id
+        )
+    )
+
+    assert result.save_path == "/downloads/music"
+    call = harness.DownloadChain.calls[0]
+    assert call["save_path"] == "/downloads/music"
+    # The adult marker is reserved for the adult type.
+    assert call["context"].media_info.data["adult"] is False
+    history = plugin.get_data("submission_history")
+    assert history[0]["type"] == "music"
+    assert plugin.messages[0]["text"].startswith("[音乐] ALBUM")
+
+
+def test_submit_adult_keeps_the_adult_marker(env):
+    module, plugin = env
+    _queue_search(harness.mteam_body([harness.make_row(7)], total=1))
+    response = plugin.search(module.SearchRequest(keyword="PRED-879"))
+
+    plugin.submit(
+        module.SubmitRequest(
+            search_id=response.search_id, candidate_id=response.items[0].id
+        )
+    )
+
+    assert harness.DownloadChain.calls[0]["context"].media_info.data["adult"] is True
+
+
+def test_invalid_music_directory_does_not_affect_adult_submits(env):
+    module, _ = env
+    plugin = harness.make_plugin(
+        module, {"save_path_av": "/downloads/av", "save_path_music": "/not/allowed"}
+    )
+    _queue_search(
+        harness.mteam_body([harness.make_row(7, name="SONG")], total=1),
+        harness.mteam_body([harness.make_row(8, name="VIDEO")], total=1),
+    )
+    music = plugin.search(module.SearchRequest(keyword="周杰伦", type="music"))
+    adult = plugin.search(module.SearchRequest(keyword="PRED-879"))
+
+    with pytest.raises(harness.HTTPException) as error:
+        plugin.submit(
+            module.SubmitRequest(
+                search_id=music.search_id, candidate_id=music.items[0].id
+            )
+        )
+    assert error.value.status_code == 400
+    assert "[invalid_save_path]" in error.value.detail
+    assert music.items[0].id in module.DirectDownload._sessions[music.search_id].candidates
+
+    result = plugin.submit(
+        module.SubmitRequest(
+            search_id=adult.search_id, candidate_id=adult.items[0].id
+        )
+    )
+    assert result.submitted is True
+    assert result.save_path == "/downloads/av"
+
+
+def test_type_without_directory_falls_back_to_moviepilot_default(env):
+    module, plugin = env
+    _queue_search(harness.mteam_body([harness.make_row(7)], total=1))
+    response = plugin.search(module.SearchRequest(keyword="周杰伦", type="music"))
+
+    result = plugin.submit(
+        module.SubmitRequest(
+            search_id=response.search_id, candidate_id=response.items[0].id
+        )
+    )
+
+    assert result.submitted is True
+    assert result.save_path is None
+
+
+def test_types_lists_every_type_with_its_directory(env):
+    module, _ = env
+    plugin = harness.make_plugin(
+        module, {"save_path_av": "/downloads/av", "save_path_music": "/not/allowed"}
+    )
+
+    result = plugin.types()
+
+    assert [(item.key, item.name, item.search_label) for item in result] == [
+        ("av", "成人", "成人区"),
+        ("music", "音乐", "音乐区"),
+        ("other", "其他", "全部分类"),
+    ]
+    adult, music, other = result
+    assert adult.save_path == "/downloads/av" and adult.save_path_error is None
+    assert adult.uses_default_path is False
+    assert music.save_path is None and music.save_path_error is not None
+    assert other.save_path is None and other.save_path_error is None
+    assert other.uses_default_path is True
+
+
+def test_types_requires_the_plugin_to_be_enabled(env):
+    module, _ = env
+    plugin = harness.make_plugin(module, {"enabled": False})
+    with pytest.raises(harness.HTTPException) as error:
+        plugin.types()
+    assert error.value.status_code == 409
+    assert "[plugin_disabled]" in error.value.detail
+
+
+def test_form_offers_one_directory_select_per_type(env):
+    module, plugin = env
+
+    form, defaults = plugin.get_form()
+
+    assert defaults["save_path_av"] == ""
+    assert defaults["save_path_music"] == ""
+    assert defaults["save_path_other"] == ""
+    assert "save_path" not in defaults
+    serialized = str(form)
+    for label in ("成人下载目录", "音乐下载目录", "其他下载目录"):
+        assert label in serialized
+    # Every configured MoviePilot directory is selectable for every type.
+    assert serialized.count("音乐目录（/downloads/music）") == 3
+
+
+def test_details_page_reports_each_directory_and_broken_ones(env):
+    module, _ = env
+    plugin = harness.make_plugin(
+        module, {"save_path_av": "/downloads/av", "save_path_music": "/not/allowed"}
+    )
+
+    serialized = str(plugin.get_page())
+
+    assert "成人：/downloads/av" in serialized
+    assert "音乐：/not/allowed" in serialized
+    assert "其他：MoviePilot 默认下载目录" in serialized
+    assert "音乐下载目录配置无效" in serialized
+    assert "成人下载目录配置无效" not in serialized
+
+
+def test_history_rows_show_the_resource_type(env):
+    module, _ = env
+    plugin = harness.make_plugin(module, {"save_path_music": "/downloads/music"})
+    _queue_search(harness.mteam_body([harness.make_row(7, name="ALBUM")], total=1))
+    response = plugin.search(module.SearchRequest(keyword="周杰伦", type="music"))
+    plugin.submit(
+        module.SubmitRequest(
+            search_id=response.search_id, candidate_id=response.items[0].id
+        )
+    )
+
+    serialized = str(plugin.get_page())
+
+    assert "[音乐] ALBUM" in serialized
+    # Rows written before resource types existed carry no type prefix.
+    plugin.save_data(
+        "submission_history",
+        [{"time": "2026-01-01 00:00:00", "title": "OLD", "download_id": "x"}],
+    )
+    assert "｜OLD｜" in str(plugin.get_page())
