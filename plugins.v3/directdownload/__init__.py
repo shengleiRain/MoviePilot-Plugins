@@ -772,7 +772,6 @@ class DirectDownload(_PluginBase):
         except ValueError as error:
             self._restore_candidate(request.search_id, request.candidate_id, stored)
             raise PluginApiError(400, "invalid_save_path", str(error)) from error
-        type_name = resource_type_name(stored.resource_type)
         site = stored.site
         raw = stored.raw
         torrent_id = self._string(raw.get("id"))
