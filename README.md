@@ -24,7 +24,7 @@ plugins.v2/p123sync/            # 123云盘同步 · V2 实现（含 Vue 前端�
 frontend.v2/p123sync/           # P123Sync 的 Vue 前端源码
 icons/Moviepilot_A.png          # 插件图标（取自官方仓库）
 tests/                          # V2/V3 契约测试、宿主桩端点测试、两版实现一致性守护
-.github/scripts/                # 官方版本门禁脚本 check_plugin_versions.py
+.github/scripts/                # 版本门禁与前端发布物检查脚本
 ```
 
 免识别下载的两个实现按官方市场规则各自自包含（市场按整目录下发），共享的
@@ -152,7 +152,12 @@ python -m pytest tests/ -q
 python .github/scripts/check_plugin_versions.py package.v2.json package.v3.json
 ```
 
-P123Sync 前端（`frontend.v2/p123sync`）：`npm ci && npm test && npm run build`。
+P123Sync 前端（`frontend.v2/p123sync`）：`npm ci && npm test && npm run build`，然后在仓库根目录运行
+`python .github/scripts/check_p123sync_frontend_bundle.py frontend.v2/p123sync/dist/assets`，
+确认已提交的 bundle 与当前源码的构建逐字节一致（CI 会做同样的检查）。
+
+`tests/v2/p123sync/test_p123client_contract.py` 对照真实安装的 `p123client` 检查插件调用的
+方法签名；本机没装这个库时该文件会被跳过，CI 会按 `requirements.txt` 里固定的版本安装后再跑。
 
 真机冒烟（V2 与 V3 各一次）：安装启用插件后，在 `/docs` 调 `/search` 与
 `/submit` 走通「搜索 → 候选提交 → 下载任务创建」链路；V3 首次加载时观察

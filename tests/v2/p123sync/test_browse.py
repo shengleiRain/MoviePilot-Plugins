@@ -19,7 +19,7 @@ def plugin_module(monkeypatch):
         'apscheduler.triggers.cron': {'CronTrigger': object},
         'apscheduler.triggers.interval': {'IntervalTrigger': lambda **kwargs: kwargs},
         'fastapi': {'Body': lambda default=None: default},
-        'app': {}, 'app.log': {'logger': SimpleNamespace(info=lambda *a: None, error=lambda *a: None, warn=lambda *a: None)},
+        'app': {}, 'app.log': {'logger': SimpleNamespace(info=lambda *a: None, error=lambda *a: None, warn=lambda *a: None, debug=lambda *a: None)},
         'app.plugins': {'_PluginBase': object}, 'app.schemas': {},
         'app.scheduler': {'Scheduler': Scheduler},
         'app.schemas.types': {'NotificationType': SimpleNamespace(Plugin='plugin')},
@@ -88,8 +88,8 @@ def test_root_source_is_preserved(plugin_module):
 
 def test_versioned_frontend_and_dashboard_registration(plugin_module):
     plugin = plugin_module.P123Sync()
-    assert plugin.plugin_version == '1.7.4'
-    assert plugin.get_render_mode() == ('vue', 'dist/v1_7_4')
+    assert plugin.plugin_version == '1.8.0'
+    assert plugin.get_render_mode() == ('vue', 'dist/v1_8_0')
     assert plugin.get_dashboard() == ({'cols': 12, 'md': 6}, {'border': False}, None)
 
 
@@ -274,7 +274,7 @@ def test_md5_reports_real_bytes_read(plugin_module, tmp_path):
     client = plugin_module.P123SyncClient('account', 'secret')
     sample = tmp_path / 'sample.bin'; content = b'a' * (1024 * 1024 + 7); sample.write_bytes(content)
     progress = []
-    assert client._file_md5(sample, on_progress=progress.append) == hashlib.md5(content).hexdigest()
+    assert client.file_md5(sample, on_progress=progress.append) == hashlib.md5(content).hexdigest()
     assert progress and progress[-1] == len(content)
     assert progress == sorted(progress) and all(0 < count <= len(content) for count in progress)
 
@@ -561,7 +561,7 @@ def test_plugin_worker_persists_and_restores_completed_sync(plugin_module, tmp_p
         def find_files_by_name(self, parent_id, name, cancel_check=None): return [x for x in self.items if x.name == name]
         def walk(self, parent_id, prefix='', cancel_check=None):
             for item in self.items: yield item.name, item
-        def _file_md5(self, path, cancel_check=None, on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
+        def file_md5(self, path, cancel_check=None, on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
         def upload(self, path, parent_id, name, on_progress=None, cancel_check=None, file_md5=None, on_stage=None):
             self.uploads += 1
             if on_progress: on_progress(100)
@@ -680,7 +680,7 @@ def test_directory_monitor_waits_for_stability_and_acknowledges_exact_files(plug
         def find_files_by_name(self, parent_id, name, cancel_check=None): return [x for x in self.items if x.name == name]
         def walk(self, parent_id, prefix='', cancel_check=None):
             for item in self.items: yield item.name,item
-        def _file_md5(self, path, cancel_check=None, on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
+        def file_md5(self, path, cancel_check=None, on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
         def upload(self,path,parent_id,name,on_progress=None,cancel_check=None,file_md5=None,on_stage=None):
             self.uploads.append(name)
             if on_progress: on_progress(100)
@@ -744,7 +744,7 @@ def test_monitor_retries_lost_upload_response_after_backoff_without_duplicate(pl
         def find_files_by_name(self,parent_id,name,cancel_check=None): return [x for x in self.items if x.name==name]
         def walk(self,parent_id,prefix='',cancel_check=None):
             for item in self.items: yield item.name,item
-        def _file_md5(self,path,cancel_check=None,on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
+        def file_md5(self,path,cancel_check=None,on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
         def upload(self,path,parent_id,name,on_progress=None,cancel_check=None,file_md5=None,on_stage=None):
             self.uploads += 1
             self.items.append(SimpleNamespace(name=name,file_id=201,size=path.stat().st_size,md5=file_md5,is_dir=False))
@@ -810,7 +810,7 @@ def test_downloader_monitor_queues_and_syncs_only_confirmed_completed_files(plug
         def find_files_by_name(self,parent_id,name,cancel_check=None): return [x for x in self.items if x.name == name]
         def walk(self,parent_id,prefix='',cancel_check=None):
             for item in self.items: yield item.name,item
-        def _file_md5(self,path,cancel_check=None,on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
+        def file_md5(self,path,cancel_check=None,on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
         def upload(self,path,parent_id,name,on_progress=None,cancel_check=None,file_md5=None,on_stage=None):
             self.uploads.append(name)
             if on_progress: on_progress(100)
@@ -946,7 +946,7 @@ def test_unexpected_worker_exit_is_durable_and_monitor_retry_reconciles(plugin_m
         def find_files_by_name(self,parent_id,name,cancel_check=None): return [x for x in self.items if x.name==name]
         def walk(self,parent_id,prefix='',cancel_check=None):
             for item in self.items: yield item.name,item
-        def _file_md5(self,path,cancel_check=None,on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
+        def file_md5(self,path,cancel_check=None,on_progress=None): return hashlib.md5(path.read_bytes()).hexdigest()
         def upload(self,path,parent_id,name,on_progress=None,cancel_check=None,file_md5=None,on_stage=None):
             self.uploads+=1
             self.items.append(SimpleNamespace(name=name,file_id=201,size=3,md5=file_md5,is_dir=False))

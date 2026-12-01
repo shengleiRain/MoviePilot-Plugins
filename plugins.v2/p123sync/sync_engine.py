@@ -61,6 +61,9 @@ COUNTERED_STATES = (FILE_PENDING, FILE_UPLOADING, FILE_DONE, FILE_INSTANT,
 TEMP_SUFFIXES = (".tmp", ".temp", ".part", ".!qb", ".downloading")
 HIDDEN_PREFIXES = (".", "~$")
 JUNK_NAMES = ("thumbs.db", "desktop.ini")
+# Run-state fields that are persisted for recovery but are not part of the
+# plugin API: api_status and the history leave them out.
+INTERNAL_KEYS = ("_retry_prior_error", "_interrupted_recoverable")
 
 
 def _normalize_source_path(path: str) -> str:
@@ -178,6 +181,11 @@ def scan_source(source_path: str, exclude_ext: Iterable[str] = (),
             abs_path = Path(dirpath) / filename
             try:
                 stat = abs_path.stat()
+            except FileNotFoundError:
+                # Listed a moment ago and gone now, or a dangling symlink:
+                # there is nothing to upload, and failing the whole pair over
+                # it would only hold back the files that are still there.
+                continue
             except OSError as err:
                 raise OSError(f"无法读取源文件 {abs_path}: {err}") from err
             rel = normalize_rel_path(abs_path.relative_to(root).as_posix())
@@ -698,8 +706,11 @@ class RunState:
                     "items": [dict(f) for f in items[start:start + page_size]]}
 
     def summary(self) -> Dict:
+        """The run as the history lists it: no file rows, no internal fields."""
         snap = self.snapshot(include_files=False)
         snap["files"] = []
+        for key in INTERNAL_KEYS:
+            snap.pop(key, None)
         snap["pairs"] = {
             pid: {k: pair[k] for k in ("name", "source", "target", "phase",
                                        "total", "done", "instant", "skipped", "failed")}
@@ -1224,9 +1235,9 @@ class SyncEngine:
             started = time.monotonic()
             self.log(f"开始计算 MD5: {local.rel_path} ({local.size / 1024 ** 2:.1f} MB)")
             if on_progress:
-                digest = self.client._file_md5(local.abs_path, self._cancelled, on_progress=on_progress)
+                digest = self.client.file_md5(local.abs_path, self._cancelled, on_progress=on_progress)
             else:
-                digest = self.client._file_md5(local.abs_path, self._cancelled)
+                digest = self.client.file_md5(local.abs_path, self._cancelled)
             self.log(f"MD5 计算完成: {local.rel_path}，耗时 {time.monotonic() - started:.1f} 秒")
             if self._journal is not None and local.mtime_ns is not None:
                 try:

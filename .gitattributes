@@ -1,0 +1,3 @@
+# The committed frontend bundle is compared byte for byte with a fresh build
+# in CI; never convert its line endings on checkout (core.autocrlf would).
+plugins.v2/p123sync/dist/** -text

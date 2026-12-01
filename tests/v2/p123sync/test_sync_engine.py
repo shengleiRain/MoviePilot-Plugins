@@ -117,7 +117,7 @@ class FakeClient:
                 return
         raise RuntimeError('not found')
 
-    def _file_md5(self, path, cancel_check=None, on_progress=None):
+    def file_md5(self, path, cancel_check=None, on_progress=None):
         if cancel_check and cancel_check():
             raise KeyboardInterrupt
         data = path.read_bytes()
@@ -138,7 +138,7 @@ class FakeClient:
         self.uploaded_sources.append(local_path.name)
         self.next_id += 1
         self.remote.setdefault(str(parent_file_id), []).append(
-            FakeItem(self.next_id, name, 0, size, file_md5 or self._file_md5(local_path)))
+            FakeItem(self.next_id, name, 0, size, file_md5 or self.file_md5(local_path)))
         return self.next_id, False
 
 
@@ -149,9 +149,9 @@ class CountingClient(FakeClient):
         super().__init__(remote)
         self.hash_calls = 0
 
-    def _file_md5(self, path, cancel_check=None, on_progress=None):
+    def file_md5(self, path, cancel_check=None, on_progress=None):
         self.hash_calls += 1
-        return super()._file_md5(path, cancel_check, on_progress)
+        return super().file_md5(path, cancel_check, on_progress)
 
 
 def make_pair(tmp_path: Path, **overrides) -> "engine_mod.TaskPairConfig":
@@ -306,7 +306,7 @@ def test_skips_are_checkpointed_in_batches_without_hashing(tmp_path):
             self.batches.append(len(keys))
             return super().mark_skipped_batch(pair_id, keys)
     class Client(FakeClient):
-        def _file_md5(self, *args, **kwargs): raise AssertionError('unexpected MD5')
+        def file_md5(self, *args, **kwargs): raise AssertionError('unexpected MD5')
     state=State()
     engine_mod.SyncEngine(Client(remote), lambda _:None, threading.Event(), state).run([make_pair(tmp_path)])
     snapshot=state.snapshot()
@@ -484,7 +484,7 @@ def test_pending_upload_size_recovery_does_not_hash_or_upload(local_tree):
     class Cloud(FakeClient):
         def find_files_by_name(self, parent_id, name, cancel_check=None):
             return [FakeItem(503, name, 0, 3)]
-        def _file_md5(self, *args, **kwargs):
+        def file_md5(self, *args, **kwargs):
             raise AssertionError('size-only recovery must not hash')
         def upload(self, *args, **kwargs):
             raise AssertionError('existing same-size file must not upload')
@@ -508,7 +508,7 @@ def test_unlisted_same_size_file_is_found_before_hash_or_upload(local_tree):
     class Cloud(FakeClient):
         def find_files_by_name(self, parent_id, name, cancel_check=None):
             return [FakeItem(503, name, 0, 3)] if name == 'a.txt' else []
-        def _file_md5(self, *args, **kwargs):
+        def file_md5(self, *args, **kwargs):
             raise AssertionError('same-size file must not be hashed')
         def upload(self, *args, **kwargs):
             raise AssertionError('same-size file must not be uploaded')
@@ -527,7 +527,7 @@ def test_live_hash_activity_shows_pending_file_and_clears_after_completion(tmp_p
     source = tmp_path / 'src'; source.mkdir(); (source / 'movie.mkv').write_bytes(b'abcdef')
     hash_started, finish_hash = threading.Event(), threading.Event()
     class Cloud(FakeClient):
-        def _file_md5(self, path, cancel_check=None, on_progress=None):
+        def file_md5(self, path, cancel_check=None, on_progress=None):
             on_progress(2)
             hash_started.set()
             assert finish_hash.wait(5)
@@ -1487,10 +1487,10 @@ def test_prefetch_hashes_next_file_during_current_upload(local_tree):
     e01_hashed = threading.Event()
 
     class Cloud(FakeClient):
-        def _file_md5(self, path, cancel_check=None, on_progress=None):
+        def file_md5(self, path, cancel_check=None, on_progress=None):
             with lock:
                 order.append(('hash_start', path.name))
-            digest = super()._file_md5(path, cancel_check, on_progress)
+            digest = super().file_md5(path, cancel_check, on_progress)
             if path.name == 'e01.mkv':
                 e01_hashed.set()
             return digest
@@ -1524,12 +1524,12 @@ def test_prefetch_wait_reuses_inflight_hash_instead_of_rehashing(local_tree):
             super().__init__(remote)
             self.hash_calls: list[str] = []
 
-        def _file_md5(self, path, cancel_check=None, on_progress=None):
+        def file_md5(self, path, cancel_check=None, on_progress=None):
             self.hash_calls.append(path.name)
             # e01 hashes slower than a.txt uploads, so the executing thread
             # reaches e01 while its background hash is still in flight.
             time.sleep(0.8 if path.name == 'e01.mkv' else 0.02)
-            return super()._file_md5(path, cancel_check, on_progress)
+            return super().file_md5(path, cancel_check, on_progress)
 
     client = StaggeredHash(remote={"0": [FakeItem(1, "test", 1)]})
     state, summary = run_engine(client, [make_pair(local_tree.parent, exclude_ext=[".nfo"])])
@@ -1544,11 +1544,11 @@ def test_prefetch_background_failure_is_reported_by_inline_rerun(local_tree):
             super().__init__(remote)
             self.hash_calls: dict[str, int] = {}
 
-        def _file_md5(self, path, cancel_check=None, on_progress=None):
+        def file_md5(self, path, cancel_check=None, on_progress=None):
             self.hash_calls[path.name] = self.hash_calls.get(path.name, 0) + 1
             if path.name == 'e01.mkv':
                 raise OSError('simulated read failure')
-            return super()._file_md5(path, cancel_check, on_progress)
+            return super().file_md5(path, cancel_check, on_progress)
 
     client = BrokenHash(remote={"0": [FakeItem(1, "test", 1)]})
     state, summary = run_engine(client, [make_pair(local_tree.parent, exclude_ext=[".nfo"])])

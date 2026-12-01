@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,10 +33,11 @@ from app.log import logger
 from app.plugins import _PluginBase
 from app.schemas.types import NotificationType
 
-from .p123_client import P123ClientError, P123SyncClient
+from .p123_client import P123ClientError, P123SyncClient, error_detail
 from .sync_journal import SyncJournal
 from .auto_monitor import discover_downloads, scan_directory, scope_for
 from .sync_engine import (
+    INTERNAL_KEYS,
     PHASE_CANCELLED,
     PHASE_ERROR,
     PHASE_FINISHED,
@@ -111,7 +113,7 @@ class P123Sync(_PluginBase):
     plugin_name = "123云盘同步"
     plugin_desc = "本地目录同步到123云盘：支持手动、目录监控及下载器监控，大小一致快速跳过、可选MD5严格校验、安全覆盖与中断恢复。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.7.4"
+    plugin_version = "1.8.0"
     plugin_author = "PrivateFilm"
     author_url = "https://github.com/shengleiRain"
     plugin_config_prefix = "p123sync_"
@@ -204,6 +206,7 @@ class P123Sync(_PluginBase):
                 except Exception as err:
                     self._journal_error = str(err)
                     logger.error(f"{LOG_PREFIX}无法安全保存任务标识: {type(err).__name__}")
+                    logger.debug(f"{LOG_PREFIX}无法安全保存任务标识: {error_detail(err)}")
                 self._apply_config_values(config)
             # The host registers jobs after init_plugin returns.
             self._apply_queued_if_safe(refresh_schedule=False)
@@ -257,10 +260,9 @@ class P123Sync(_PluginBase):
         """Do not invalidate recovery data or another worker's credentials."""
         if self._run_in_progress or self._journal_error:
             return False
-        already_owned = bool(self._journal and self._journal.is_owned())
-        if not already_owned and not self._claim_journal():
-            return False
-        try:
+        with self._owned_journal() as owned:
+            if not owned:
+                return False
             if self._queue_loaded or self._queued_config:
                 try:
                     self._queued_config = self.get_data(PENDING_CONFIG_KEY)
@@ -284,6 +286,7 @@ class P123Sync(_PluginBase):
                 except Exception as err:
                     self._queue_error = type(err).__name__
                     logger.error(f"{LOG_PREFIX}取消待生效设置失败: {type(err).__name__}")
+                    logger.debug(f"{LOG_PREFIX}取消待生效设置失败: {error_detail(err)}")
                     return False
             snap = self._state.snapshot()
             if (snap['phase'] not in ('idle', PHASE_FINISHED) or snap.get('error') or
@@ -304,9 +307,24 @@ class P123Sync(_PluginBase):
             except Exception as err:
                 self._queue_error = type(err).__name__
                 logger.error(f"{LOG_PREFIX}待生效配置保存失败: {type(err).__name__}")
+                logger.debug(f"{LOG_PREFIX}待生效配置保存失败: {error_detail(err)}")
                 return False
+
+    @contextmanager
+    def _owned_journal(self, claim: bool = True):
+        """Hold the cross-instance run lock inside the ``with`` block.
+
+        An instance that already owns the lock keeps it afterwards; otherwise
+        the lock is claimed for the block and released on exit. Yields whether
+        the lock is held. A caller that hands the lock over to a worker thread
+        releases it in that worker instead (see ``_start_run``).
+        """
+        already_owned = bool(self._journal and self._journal.is_owned())
+        owned = already_owned or (claim and self._claim_journal())
+        try:
+            yield owned
         finally:
-            if not already_owned:
+            if owned and not already_owned:
                 self._release_journal()
 
     def _refresh_schedule(self):
@@ -317,6 +335,7 @@ class P123Sync(_PluginBase):
         except Exception as err:
             self._schedule_error = type(err).__name__
             logger.error(f"{LOG_PREFIX}刷新定时服务失败: {type(err).__name__}")
+            logger.debug(f"{LOG_PREFIX}刷新定时服务失败: {error_detail(err)}")
 
     def _claim_journal(self) -> bool:
         """Own the cross-instance run lock until the worker is finished."""
@@ -355,12 +374,10 @@ class P123Sync(_PluginBase):
     def _refresh_external_run(self):
         if not self._external_run_active or not self._journal or self._run_in_progress:
             return
-        if self._claim_journal():
-            try:
+        with self._owned_journal() as owned:
+            if owned:
                 self._apply_queued_if_safe()
-            finally:
-                self._release_journal()
-        else:
+                return
             # Read-only while the other worker owns the lock; do not mark it
             # interrupted or alter the journal.
             try:
@@ -506,7 +523,7 @@ class P123Sync(_PluginBase):
     @staticmethod
     def get_render_mode() -> Tuple[str, Optional[str]]:
         """Vue federated frontend with a versioned asset directory."""
-        return "vue", "dist/v1_7_4"
+        return "vue", "dist/v1_8_0"
 
     def get_dashboard(self, key: str = "", user_agent: str = None) -> Tuple[dict, dict, None]:
         """Register the federated Dashboard with the MoviePilot host."""
@@ -608,6 +625,9 @@ class P123Sync(_PluginBase):
         with self._run_lock:
             self._refresh_external_run()
         snapshot = self._state.snapshot(include_files=include_files)
+        # Retry bookkeeping is persisted with the run but is not part of the API.
+        for key in INTERNAL_KEYS:
+            snapshot.pop(key, None)
         snapshot["persistence_error"] = self._journal_error
         snapshot["pending_config"] = bool(self._queued_config or self._pending_config)
         snapshot["pending_config_error"] = self._queue_error
@@ -811,21 +831,20 @@ class P123Sync(_PluginBase):
         with self._run_lock:
             if self._queue_error:
                 return {"success": False, "message": "无法读取待生效配置，请检查插件数据存储"}
-            claimed = False
-            if not self._run_in_progress:
-                if self._journal_error:
+            if not self._run_in_progress and self._journal_error:
+                return {"success": False, "message": "同步状态存储不可用，请修复后重新加载插件"}
+            # A running worker owns the lock; otherwise hold it for the save.
+            with self._owned_journal(claim=not self._run_in_progress) as claimed:
+                if not claimed and not self._run_in_progress and self._journal_error:
                     return {"success": False, "message": "同步状态存储不可用，请修复后重新加载插件"}
-                claimed = self._claim_journal()
-                if not claimed and self._journal_error:
-                    return {"success": False, "message": "同步状态存储不可用，请修复后重新加载插件"}
-            try:
                 if self._run_in_progress or self._external_run_active or self._queued_config:
                     try:
                         self._queue_config(config)
                     except Exception as err:
                         logger.error(f"{LOG_PREFIX}待生效配置保存失败: {type(err).__name__}")
+                        logger.debug(f"{LOG_PREFIX}待生效配置保存失败: {error_detail(err)}")
                         return {"success": False, "message": "无法保存待生效配置，请检查插件数据存储"}
-                    if claimed:
+                    if claimed and not self._run_in_progress:
                         self._apply_queued_if_safe()
                     if self._queue_error:
                         return {"success": False, "message": "待生效设置处理失败，请检查插件数据存储"}
@@ -847,28 +866,21 @@ class P123Sync(_PluginBase):
                 self._refresh_schedule()
                 return {"success": True, "schedule_error": bool(self._schedule_error),
                         "message": "设置已保存，但定时服务刷新失败，请重新加载插件" if self._schedule_error else "已保存"}
-            finally:
-                if claimed:
-                    self._release_journal()
 
     def api_discard_pending_config(self) -> Dict[str, Any]:
         with self._run_lock:
-            claimed = False
-            if not self._run_in_progress:
-                claimed = self._claim_journal()
-                if not claimed:
+            with self._owned_journal(claim=not self._run_in_progress) as owned:
+                if not owned and not self._run_in_progress:
                     return {"success": False, "message": "旧实例仍在停止，请稍后再取消待生效设置"}
-            try:
-                self.del_data(PENDING_CONFIG_KEY)
-                self._queued_config = None
-                self._pending_config = None
-                self._queue_error = None
-                return {"success": True, "message": "已取消待生效设置"}
-            except Exception:
-                return {"success": False, "message": "取消待生效设置失败，请检查插件数据存储"}
-            finally:
-                if claimed:
-                    self._release_journal()
+                try:
+                    self.del_data(PENDING_CONFIG_KEY)
+                    self._queued_config = None
+                    self._pending_config = None
+                    self._queue_error = None
+                    return {"success": True, "message": "已取消待生效设置"}
+                except Exception as err:
+                    logger.debug(f"{LOG_PREFIX}取消待生效设置失败: {error_detail(err)}")
+                    return {"success": False, "message": "取消待生效设置失败，请检查插件数据存储"}
 
     def api_browse_local(self, request: BrowseRequest) -> Dict[str, Any]:
         try:
@@ -954,6 +966,7 @@ class P123Sync(_PluginBase):
             except Exception as err:
                 self._monitor_thread = None
                 logger.error(f"{LOG_PREFIX}监控启动失败，将由健康检查重试: {type(err).__name__}")
+                logger.debug(f"{LOG_PREFIX}监控启动失败: {error_detail(err)}")
                 with self._monitor_lock:
                     self._monitor_status['_error'] = {'state':'error', 'message':'监控启动失败，健康检查将重试'}
 
@@ -966,6 +979,7 @@ class P123Sync(_PluginBase):
                     return
             except Exception as err:
                 logger.error(f"{LOG_PREFIX}监控检查失败: {type(err).__name__}")
+                logger.debug(f"{LOG_PREFIX}监控检查失败: {error_detail(err)}")
                 with self._monitor_lock:
                     self._monitor_status['_error'] = {'state':'error', 'message':'监控检查失败，将自动重试'}
             if stop.wait(MONITOR_INTERVAL_SECONDS):
@@ -1049,6 +1063,7 @@ class P123Sync(_PluginBase):
                     status[pair.id] = {'mode':pair.trigger_mode, 'state':'error',
                                        'message':'下载器检查失败，请检查连接、MoviePilot 版本及路径映射'}
                 logger.error(f"{LOG_PREFIX}下载器检查失败: {type(err).__name__}")
+                logger.debug(f"{LOG_PREFIX}下载器检查失败: {error_detail(err)}")
         if stop.is_set():
             return
         ready: Dict[str, Dict[str, Dict]] = {}
@@ -1126,6 +1141,7 @@ class P123Sync(_PluginBase):
                         self._journal.monitor_fail(pair.id, scope, path, size, mtime, journal_error, now)
         except Exception as err:
             logger.error(f"{LOG_PREFIX}记录监控重试时间失败: {type(err).__name__}")
+            logger.debug(f"{LOG_PREFIX}记录监控重试时间失败: {error_detail(err)}")
 
     # --------------------------------------------------------------- runner
 
@@ -1137,8 +1153,28 @@ class P123Sync(_PluginBase):
                 self._passport,
                 self._password,
                 logger=lambda msg: logger.info(f"{LOG_PREFIX}{msg}"),
+                # Low-level failures are logged with detail at DEBUG only.
+                debug=lambda msg: logger.debug(f"{LOG_PREFIX}{msg}"),
             )
         return self._client
+
+    def _prune_journal(self):
+        """Drop stored file details that neither the history page nor the
+        PrivateFilm view can reach anymore (see ``SyncJournal.prune_runs``)."""
+        if not self._journal:
+            return
+        try:
+            removed = self._journal.prune_runs(HISTORY_LIMIT)
+            if not removed:
+                return
+            if self._journal.needs_full_vacuum:
+                # One-time rebuild of a journal created before 1.8.0; on a
+                # large one it keeps the state file busy for a while.
+                logger.info(f"{LOG_PREFIX}正在压缩同步状态数据库（仅此一次，已清理 {removed} 条历史记录）")
+            self._journal.compact()
+        except Exception as err:
+            logger.warn(f"{LOG_PREFIX}清理历史同步记录失败: {type(err).__name__}")
+            logger.debug(f"{LOG_PREFIX}清理历史同步记录失败: {error_detail(err)}")
 
     def _start_run(self, pairs: List[TaskPairConfig], trigger: str,
                    selected_paths: Optional[Dict[str, Dict[str, Dict]]] = None) -> Tuple[bool, str]:
@@ -1150,44 +1186,48 @@ class P123Sync(_PluginBase):
                 return False, f"无法保存同步状态：{self._journal_error}"
             if not self._claim_journal():
                 return False, "上一个插件实例仍在同步或停止，请稍后重试"
-            current = {pair.id: pair for pair in self._pairs if pair.enabled}
-            if any(current.get(pair.id) != pair for pair in pairs):
-                self._release_journal()
-                return False, "任务配置已更新，请刷新页面后重试"
-            if any(f.get("transfer") for f in self._state.snapshot().get("files", [])):
-                self._release_journal()
-                return False, "存在待核对的云盘临时文件，请先重试相关失败文件"
-            self._run_in_progress = True
-            self._cancel_event = threading.Event()
-            previous_state = self._state
-            self._state = RunState(trigger=trigger, journal=self._journal)
-            state = self._state
-            cancel_event = self._cancel_event
+            # The lock is handed to the worker once it has started; until then
+            # every way out below gives it back here.
+            started = False
             try:
-                state.begin(pairs)
-            except Exception as err:
-                self._run_in_progress = False
-                self._state = previous_state
-                self._journal_error = str(err)
-                self._release_journal()
-                return False, f"无法保存同步初始状态：{err}"
-            try:
-                self._worker = threading.Thread(
-                    target=self._sync_worker,
-                    args=(pairs, state, cancel_event, None, selected_paths),
-                    name="p123sync-worker",
-                    daemon=True,
-                )
-                self._worker.start()
-            except Exception as err:
-                self._run_in_progress = False
+                current = {pair.id: pair for pair in self._pairs if pair.enabled}
+                if any(current.get(pair.id) != pair for pair in pairs):
+                    return False, "任务配置已更新，请刷新页面后重试"
+                if any(f.get("transfer") for f in self._state.snapshot().get("files", [])):
+                    return False, "存在待核对的云盘临时文件，请先重试相关失败文件"
+                self._run_in_progress = True
+                self._cancel_event = threading.Event()
+                previous_state = self._state
+                self._state = RunState(trigger=trigger, journal=self._journal)
+                state = self._state
+                cancel_event = self._cancel_event
                 try:
-                    state.finish(PHASE_ERROR, str(err))
-                except Exception as persist_err:
-                    self._journal_error = str(persist_err)
-                self._release_journal()
-                return False, f"无法启动同步：{err}"
-            return True, f"同步已开始（{len(pairs)} 个任务对）"
+                    state.begin(pairs)
+                except Exception as err:
+                    self._run_in_progress = False
+                    self._state = previous_state
+                    self._journal_error = str(err)
+                    return False, f"无法保存同步初始状态：{err}"
+                try:
+                    self._worker = threading.Thread(
+                        target=self._sync_worker,
+                        args=(pairs, state, cancel_event, None, selected_paths),
+                        name="p123sync-worker",
+                        daemon=True,
+                    )
+                    self._worker.start()
+                except Exception as err:
+                    self._run_in_progress = False
+                    try:
+                        state.finish(PHASE_ERROR, str(err))
+                    except Exception as persist_err:
+                        self._journal_error = str(persist_err)
+                    return False, f"无法启动同步：{err}"
+                started = True
+                return True, f"同步已开始（{len(pairs)} 个任务对）"
+            finally:
+                if not started:
+                    self._release_journal()
 
     def _scheduled_sync(self):
         """Entry used by MoviePilot's scheduler (already a worker thread)."""
@@ -1204,28 +1244,33 @@ class P123Sync(_PluginBase):
             if not self._claim_journal():
                 logger.info(f"{LOG_PREFIX}其他插件实例正在同步，跳过定时触发")
                 return
-            pairs = [p for p in self._pairs if p.enabled and p.trigger_mode == TRIGGER_MANUAL]
-            if not pairs:
-                self._release_journal()
-                return
-            if any(f.get("transfer") for f in self._state.snapshot().get("files", [])):
-                self._release_journal()
-                logger.warn(f"{LOG_PREFIX}存在待核对的云盘临时文件，跳过定时同步")
-                return
-            self._run_in_progress = True
-            self._cancel_event = threading.Event()
-            self._state = RunState(trigger="schedule", journal=self._journal)
-            state = self._state
-            cancel_event = self._cancel_event
-            self._worker = threading.current_thread()
+            # This thread becomes the worker and releases the lock in
+            # _sync_worker; every way out before that gives it back here.
+            started = False
             try:
-                state.begin(pairs)
-            except Exception as err:
-                self._run_in_progress = False
-                self._journal_error = str(err)
-                logger.error(f"{LOG_PREFIX}定时同步无法保存初始状态：{err}")
-                self._release_journal()
-                return
+                pairs = [p for p in self._pairs if p.enabled and p.trigger_mode == TRIGGER_MANUAL]
+                if not pairs:
+                    return
+                if any(f.get("transfer") for f in self._state.snapshot().get("files", [])):
+                    logger.warn(f"{LOG_PREFIX}存在待核对的云盘临时文件，跳过定时同步")
+                    return
+                self._run_in_progress = True
+                self._cancel_event = threading.Event()
+                self._state = RunState(trigger="schedule", journal=self._journal)
+                state = self._state
+                cancel_event = self._cancel_event
+                self._worker = threading.current_thread()
+                try:
+                    state.begin(pairs)
+                except Exception as err:
+                    self._run_in_progress = False
+                    self._journal_error = str(err)
+                    logger.error(f"{LOG_PREFIX}定时同步无法保存初始状态：{err}")
+                    return
+                started = True
+            finally:
+                if not started:
+                    self._release_journal()
         self._sync_worker(pairs, state, cancel_event)
 
     def _sync_worker(self, pairs: List[TaskPairConfig], state: RunState,
@@ -1261,6 +1306,7 @@ class P123Sync(_PluginBase):
                         self._journal_error = str(persist_err)
                 self._mark_monitor_failures(state, pairs, selected_paths, retry_paths)
                 self._persist_history(summary=state.summary())
+                self._prune_journal()
             finally:
                 with self._run_lock:
                     self._run_in_progress = False
@@ -1275,6 +1321,7 @@ class P123Sync(_PluginBase):
                                 self._queue_error = type(err).__name__
                                 self._pending_config = pending_config
                                 logger.error(f"{LOG_PREFIX}待生效配置保存失败: {type(err).__name__}")
+                                logger.debug(f"{LOG_PREFIX}待生效配置保存失败: {error_detail(err)}")
                         self._apply_queued_if_safe()
                         if stop_requested:
                             self.stop_service()

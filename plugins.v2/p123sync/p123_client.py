@@ -40,6 +40,34 @@ MD5_CHUNK_SIZE = 1024 * 1024
 UPLOAD_RETRIES = 6
 UPLOAD_RETRY_WAIT_SECONDS = 10
 UPLOAD_TIMEOUT_SECONDS = 300
+# Longest diagnostic text written to the DEBUG log for one failure.
+ERROR_DETAIL_LIMIT = 300
+# A URL's query can carry signatures or tokens; only the address is kept.
+URL_QUERY_RE = re.compile(r"""(https?://[^\s?'"<>]+)\?[^\s'"<>]*""")
+# A bearer token, wherever it is mentioned.
+BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+")
+# The value of a credential-like key in a dumped response, Python or JSON
+# style; library errors quote the whole response body in their message.
+SECRET_FIELD_RE = re.compile(
+    r"""(?i)(["']?[\w-]*(?:token|secret|password|passwd|authorization|signature"""
+    r"""|access_?key|private_?key)[\w-]*["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,}\s]+)"""
+)
+
+
+def error_detail(error: BaseException, limit: int = ERROR_DETAIL_LIMIT) -> str:
+    """Diagnostic text of a low-level failure, for the DEBUG log only.
+
+    The messages that users and the regular log see keep just the exception
+    class and the service code, because responses and URLs can carry
+    credentials or signed parameters. This adds the exception's own message
+    with bearer tokens, URL queries and credential-like fields cut out, for
+    troubleshooting with DEBUG logging on.
+    """
+    text = f"{type(error).__name__}: {error}"
+    text = BEARER_RE.sub("Bearer <removed>", text)
+    text = URL_QUERY_RE.sub(r"\1?<removed>", text)
+    text = SECRET_FIELD_RE.sub(r"\1<removed>", text)
+    return " ".join(text.split())[:limit]
 
 
 class P123ClientError(Exception):
@@ -85,10 +113,12 @@ class P123AutoClient:
     exist for the account.
     """
 
-    def __init__(self, passport: str, password: str):
+    def __init__(self, passport: str, password: str,
+                 debug: Optional[Callable[[str], None]] = None):
         self._passport = passport
         self._password = password
         self._client: Optional[P123Client] = None
+        self._debug = debug or (lambda _msg: None)
 
     def _build(self) -> P123Client:
         return P123Client(self._passport, self._password)
@@ -110,6 +140,7 @@ class P123AutoClient:
                 self._client = self._build()
             result = getattr(self._client, name)(*args, **kwargs)
         except Exception as err:
+            self._debug(f"{name} 调用失败: {error_detail(err)}")
             raise P123ClientError(f"{name} 调用失败（{type(err).__name__}）") from err
         if (
             isinstance(result, dict)
@@ -121,6 +152,7 @@ class P123AutoClient:
                 self._client = self._build()
                 result = getattr(self._client, name)(*args, **kwargs)
             except Exception as err:
+                self._debug(f"{name} 重连后调用失败: {error_detail(err)}")
                 raise P123ClientError(f"{name} 重连后调用失败（{type(err).__name__}）") from err
         return result
 
@@ -134,9 +166,11 @@ class P123SyncClient:
         password: str,
         logger: Optional[Callable[[str], None]] = None,
         page_interval: float = PAGE_INTERVAL_SECONDS,
+        debug: Optional[Callable[[str], None]] = None,
     ):
-        self.client = P123AutoClient(passport, password)
+        self.client = P123AutoClient(passport, password, debug=debug)
         self._logger = logger or (lambda _msg: None)
+        self._debug = debug or (lambda _msg: None)
         self._page_interval = page_interval
         self._list_lock = threading.Lock()
         self._next_list_at = 0.0
@@ -161,6 +195,7 @@ class P123SyncClient:
             raw_code = resp.get("code") if isinstance(resp, dict) else None
             code = str(raw_code) if isinstance(raw_code, (int, str)) and not isinstance(raw_code, bool) else ""
             detail = f"，云盘错误码 {code}" if re.fullmatch(r"-?\d{1,10}", code) else ""
+            self._debug(f"{name} 响应异常: {error_detail(err)}")
             raise P123ClientError(f"{name} 响应异常（{type(err).__name__}{detail}）",
                                   service_code=int(code) if detail else None, operation=name) from err
         return resp
@@ -320,8 +355,9 @@ class P123SyncClient:
         except P123ClientError:
             return False
 
-    def _file_md5(self, path: Path, cancel_check: Optional[Callable[[], bool]] = None,
-                  on_progress: Optional[Callable[[int], None]] = None) -> str:
+    def file_md5(self, path: Path, cancel_check: Optional[Callable[[], bool]] = None,
+                 on_progress: Optional[Callable[[int], None]] = None) -> str:
+        """MD5 of a local file, reporting the bytes read so far."""
         hasher = md5()
         processed = 0
         last_report = 0.0
@@ -364,7 +400,7 @@ class P123SyncClient:
     ) -> Tuple[int, bool]:
         """Upload one file. Returns (remote_file_id, instant_upload)."""
         file_size = local_path.stat().st_size
-        file_md5 = file_md5 or self._file_md5(local_path, cancel_check)
+        file_md5 = file_md5 or self.file_md5(local_path, cancel_check)
         if cancel_check and cancel_check():
             raise KeyboardInterrupt
 

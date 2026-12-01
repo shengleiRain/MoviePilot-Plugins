@@ -89,6 +89,67 @@ describe('sync task page', () => {
     expect(wrapper.text()).not.toContain('还没有同步任务')
     wrapper.unmount()
   })
+
+  it('polls slowly when idle and re-reads tasks and history right after a run', async () => {
+    // Only the intervals and the clock are faked: flushPromises() relies on a
+    // real setImmediate to let each tick finish, as between two browser ticks.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    expect(document.hidden).toBe(false)
+    const calls = []
+    const status = { run_id: 'r', running: false, phase: 'finished', started_at: 1, counters: { total_files: 0, failed: 0 }, pairs: {} }
+    const api = { get: vi.fn(async path => {
+      calls.push(path)
+      // A fresh object per response, like a real JSON body; Vue only sees a
+      // change when the ref is assigned something new.
+      if (path.includes('/status')) return { ...status }
+      if (path.endsWith('/tasks')) return { tasks: [] }
+      if (path.endsWith('/history')) return { list: [] }
+      return { run_id: 'r', page: 1, pages: 1, total: 0, items: [] }
+    }) }
+    const wrapper = mount(AppPage, { props: { api }, global: { plugins: [createVuetify({ components, directives })], stubs: { VSnackbar: true } } })
+    const step = async (ms) => {
+      // Move the clock in short slices and let the page finish each tick, as
+      // a browser does between two timer callbacks.
+      for (let left = ms; left > 0; left -= 1000) {
+        await vi.advanceTimersByTimeAsync(Math.min(left, 1000))
+        await flushPromises()
+      }
+    }
+    const count = part => calls.filter(path => path.includes(part)).length
+    await flushPromises()
+    expect(count('/tasks')).toBe(1)
+    expect(count('/history')).toBe(1)
+
+    calls.length = 0
+    // Idle: no request before 10 seconds, then status only. The old page
+    // asked for status, tasks, history and files every 2 seconds forever.
+    await step(9000)
+    expect(count('/status')).toBe(0)
+    await step(1000)
+    expect(count('/status')).toBe(1)
+    expect(count('/tasks')).toBe(0)
+    expect(count('/history')).toBe(0)
+
+    calls.length = 0
+    // A running sync is polled every 2 seconds, and when it ends the task
+    // and history views are brought up to date on the next tick.
+    status.running = true
+    status.phase = 'uploading'
+    await step(10000)
+    expect(count('/status')).toBe(1)
+    await step(10000)
+    expect(count('/status')).toBe(6)
+    calls.length = 0
+    status.running = false
+    status.phase = 'finished'
+    await step(2000)
+    // The tick that sees the end of the run fetches the status twice: once
+    // to notice it and once as part of the full refresh.
+    expect(count('/status')).toBe(2)
+    expect(count('/tasks')).toBe(1)
+    expect(count('/history')).toBe(1)
+    wrapper.unmount()
+  })
 })
 
 it('paginates failures from the API and retries only the selected record', async () => {

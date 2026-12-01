@@ -200,7 +200,14 @@ const filesLoading = ref(false)
 const filesError = ref('')
 let fileRequestSequence = 0
 const snackbar = reactive({ show: false, text: '', color: 'success' })
+const RUNNING_POLL_MS = 2000
+const IDLE_POLL_MS = 10000
+const SLOW_REFRESH_MS = 60000
 let timer = null
+// Tasks and history only change when settings are edited or a run ends, so
+// they are re-read at a slow rate and right after a run, not on every tick.
+let wasRunning = false
+let nextFullRefreshAt = 0
 
 const running = computed(() => !!status.value?.running || !!status.value?.external_run_active)
 const activeWork = computed(() => running.value ? status.value?.activity || null : null)
@@ -407,14 +414,38 @@ async function cancelRun() {
   }
 }
 
+function schedule() {
+  if (timer) clearInterval(timer)
+  // Status drives the view: fast while a run is in progress, slow when idle.
+  timer = setInterval(tick, running.value ? RUNNING_POLL_MS : IDLE_POLL_MS)
+}
+
+async function tick() {
+  // A hidden tab has nobody watching it; it catches up when shown again.
+  if (document.hidden) return
+  const full = Date.now() >= nextFullRefreshAt
+  if (full) nextFullRefreshAt = Date.now() + SLOW_REFRESH_MS
+  await refresh(full)
+  // The run just ended: bring the task and history views up to date now
+  // rather than at the next, slow tick.
+  if (wasRunning && !running.value && !full) await refresh(true)
+  wasRunning = running.value
+  schedule()
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) refresh(true)
+}
+
 onMounted(() => {
+  nextFullRefreshAt = Date.now() + SLOW_REFRESH_MS
   refresh(true)
-  timer = setInterval(() => {
-    refresh(!running.value)
-  }, 2000)
+  schedule()
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onUnmounted(() => {
   if (timer) clearInterval(timer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 

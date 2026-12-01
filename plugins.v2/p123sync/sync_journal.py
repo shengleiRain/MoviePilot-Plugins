@@ -2,6 +2,7 @@
 
 No account credentials are stored here. Each transition and its run metadata
 are committed together; incomplete runs are reconciled on the next start.
+Older runs are pruned by :meth:`SyncJournal.prune_runs` after every sync.
 """
 from __future__ import annotations
 
@@ -15,6 +16,11 @@ from typing import Dict, Iterable, Optional
 
 # Consecutive identical failures before a monitored file stops auto-retrying.
 MONITOR_GIVE_UP_FAILURES = 5
+# PRAGMA user_version of a journal that releases freed pages by itself; a
+# journal with a lower value predates that and is rebuilt once by compact().
+INCREMENTAL_VACUUM_VERSION = 1
+# File rows deleted per transaction while pruning, to keep each commit small.
+PRUNE_BATCH_SIZE = 2000
 
 
 class SyncJournal:
@@ -27,8 +33,16 @@ class SyncJournal:
             self._lease_file.write(b'0')
             self._lease_file.flush()
         self._lease_owned = False
+        # A journal created here can hand freed pages back right away. An
+        # existing one keeps its mode until compact() converts it during a
+        # sync, never while the plugin is loading. SQLite only lets a
+        # zero-length file switch on auto-vacuum, so that comes first: even
+        # the header written by journal_mode=WAL counts as "not empty".
+        fresh = not path.exists() or path.stat().st_size == 0
         self._conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
         with self._conn:
+            if fresh:
+                self._conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
             self._conn.execute('PRAGMA journal_mode=WAL')
             self._conn.execute('CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, meta TEXT NOT NULL)')
             self._conn.execute('CREATE TABLE IF NOT EXISTS files (run_id TEXT NOT NULL, file_key TEXT NOT NULL, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(run_id, file_key))')
@@ -36,6 +50,8 @@ class SyncJournal:
             self._conn.execute('CREATE TABLE IF NOT EXISTS current_run (id INTEGER PRIMARY KEY CHECK(id=1), run_id TEXT NOT NULL)')
             self._conn.execute('CREATE TABLE IF NOT EXISTS monitor_files (pair_id TEXT NOT NULL, scope TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, changed_at REAL NOT NULL, present INTEGER NOT NULL DEFAULT 1, synced_size INTEGER, synced_mtime_ns INTEGER, retry_after REAL NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY(pair_id,scope,path))')
             self._conn.execute('CREATE TABLE IF NOT EXISTS md5_cache (path TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, md5 TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(path, size, mtime_ns))')
+            if fresh:
+                self._conn.execute(f'PRAGMA user_version={INCREMENTAL_VACUUM_VERSION}')
 
     def acquire(self) -> bool:
         """Nonblocking OS lock; the kernel releases it if the process dies."""
@@ -215,6 +231,72 @@ class SyncJournal:
                                       (run_id, page_size, (page - 1) * page_size)).fetchall()
             return {'run_id':run_id, 'page':page, 'page_size':page_size, 'total':total,
                     'pages':pages, 'items':[json.loads(row[0]) for row in rows]}
+
+    def prune_runs(self, keep: int) -> int:
+        """Delete stored file details that nothing can read anymore.
+
+        The history page reaches the newest ``keep`` runs and the acquisition
+        view trusts the newest record of a file for a scope; rows that are
+        neither would grow without bound, one per file per run. Returns the
+        number of file rows removed.
+        """
+        with self._lock:
+            keep = max(1, keep)
+            keep_ids = [row[0] for row in self._conn.execute(
+                'SELECT run_id FROM runs ORDER BY rowid DESC LIMIT ?', (keep,))]
+            current = self._conn.execute('SELECT run_id FROM current_run WHERE id=1').fetchone()
+            if current and current[0] not in keep_ids:
+                keep_ids.append(current[0])
+            marks = ','.join('?' * len(keep_ids))
+            with self._conn:
+                self._conn.execute('DROP TABLE IF EXISTS temp.latest_records')
+                self._conn.execute('CREATE TEMP TABLE latest_records (rowid INTEGER PRIMARY KEY)')
+                self._conn.execute('''INSERT INTO latest_records(rowid) SELECT MAX(rowid) FROM files
+                    GROUP BY file_key, json_extract(data, '$.sync_scope'), json_extract(data, '$.monitor_scope')''')
+            removed = 0
+            last = 0
+            while True:
+                batch = self._conn.execute(
+                    f'SELECT rowid FROM files WHERE rowid > ? AND run_id NOT IN ({marks}) '
+                    'AND rowid NOT IN (SELECT rowid FROM latest_records) ORDER BY rowid LIMIT ?',
+                    (last, *keep_ids, PRUNE_BATCH_SIZE)).fetchall()
+                if not batch:
+                    break
+                ids = [row[0] for row in batch]
+                with self._conn:
+                    self._conn.execute(f'DELETE FROM files WHERE rowid IN ({",".join("?" * len(ids))})', ids)
+                removed += len(ids)
+                last = ids[-1]
+            with self._conn:
+                self._conn.execute(f'DELETE FROM runs WHERE run_id NOT IN ({marks})', keep_ids)
+                self._conn.execute('DROP TABLE IF EXISTS temp.latest_records')
+            return removed
+
+    @property
+    def needs_full_vacuum(self) -> bool:
+        """Whether :meth:`compact` still has to rebuild the whole file once."""
+        with self._lock:
+            version = self._conn.execute('PRAGMA user_version').fetchone()[0]
+            return version < INCREMENTAL_VACUUM_VERSION
+
+    def compact(self) -> bool:
+        """Give the pages freed by :meth:`prune_runs` back to the disk.
+
+        Returns True after the one-time full ``VACUUM`` that converts a journal
+        created before incremental auto-vacuum; such a rebuild can take a
+        while on a large journal, so callers log it beforehand.
+        """
+        with self._lock:
+            version = self._conn.execute('PRAGMA user_version').fetchone()[0]
+            if version < INCREMENTAL_VACUUM_VERSION:
+                self._conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                self._conn.execute('VACUUM')
+                self._conn.execute(f'PRAGMA user_version={INCREMENTAL_VACUUM_VERSION}')
+                return True
+            # The statement reports one row per page it gives back and only
+            # runs as far as its rows are fetched, so drain it completely.
+            self._conn.execute('PRAGMA incremental_vacuum').fetchall()
+            return False
 
     def close(self):
         self.release()
