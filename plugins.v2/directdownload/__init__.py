@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -169,12 +169,23 @@ class TypeResponse(BaseModel):
     uses_default_path: bool = False
 
 
+class HistoryRecord(BaseModel):
+    """One stored submission, as listed on the plugin detail page."""
+
+    time: Optional[str] = None
+    type: Optional[str] = None
+    keyword: Optional[str] = None
+    title: Optional[str] = None
+    download_id: Optional[str] = None
+    save_path: Optional[str] = None
+
+
 @dataclass
 class _StoredCandidate:
-    """Raw row and the site context needed only at submit time."""
+    """Raw row of one candidate; its session holds the site context."""
 
     raw: Dict[str, Any]
-    site: Dict[str, Any]
+    site_id: int
     keyword: str
     # Carried per candidate so submit resolves the directory of the type the
     # search was made for, whatever the plugin config looked like since.
@@ -197,6 +208,9 @@ class _SearchSession:
     keyword: str
     candidates: Dict[str, _StoredCandidate]
     resource_type: str
+    # One copy of each searched site's context, credentials included, taken
+    # at search time; the session's candidates refer to it by site id.
+    sites: Dict[int, Dict[str, Any]] = field(default_factory=dict)
 
 
 class DirectDownload(_PluginBase):
@@ -208,7 +222,7 @@ class DirectDownload(_PluginBase):
         "成人、音乐、其他三类资源可分别设置下载目录。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "PrivateFilm"
     author_url = "https://github.com/shengleirain"
     plugin_config_prefix = "directdownload_"
@@ -256,7 +270,7 @@ class DirectDownload(_PluginBase):
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
-        """Expose search, submit, type, site and configured-path endpoints."""
+        """Expose search, submit, type, site, path and history endpoints."""
 
         return [
             {
@@ -299,10 +313,18 @@ class DirectDownload(_PluginBase):
                 "summary": "查询 MoviePilot 下载路径",
                 "response_model": List[PathResponse],
             },
+            {
+                "path": "/history",
+                "endpoint": self.history,
+                "methods": ["GET"],
+                "auth": "apikey",
+                "summary": "查询最近的提交记录",
+                "response_model": List[HistoryRecord],
+            },
         ]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        """Render the standard V2 configuration form on a responsive grid."""
+        """Render the configuration form on a responsive grid."""
 
         return [
             {
@@ -594,6 +616,7 @@ class DirectDownload(_PluginBase):
         """Return only sites this plugin can actually search."""
 
         try:
+            self._require_enabled()
             return [
                 SupportedSite(
                     id=int(site["id"]),
@@ -605,6 +628,22 @@ class DirectDownload(_PluginBase):
             ]
         except PluginApiError as error:
             raise self._to_http_error(error) from error
+
+    def history(self) -> List[HistoryRecord]:
+        """Return the stored submissions, newest first."""
+
+        try:
+            self._require_enabled()
+        except PluginApiError as error:
+            raise self._to_http_error(error) from error
+        records: List[HistoryRecord] = []
+        for record in self._load_history():
+            try:
+                records.append(HistoryRecord(**record))
+            except Exception:
+                # A malformed stored row must not hide the other records.
+                continue
+        return records
 
     def paths(self) -> List[PathResponse]:
         """Return configured MoviePilot paths without exposing arbitrary paths."""
@@ -672,17 +711,20 @@ class DirectDownload(_PluginBase):
         entry = self._cache_get(cache_key)
         if entry is not None:
             fetched_rows: List[_FetchedRow] = entry["rows"]
-            total: Optional[int] = entry["total"]
+            complete: bool = entry["complete"]
+            single_query: bool = entry["single_query"]
+            upstream_total: Optional[int] = entry["upstream_total"]
         else:
             fetched_rows = []
-            totals: List[int] = []
-            all_totals_known = True
+            # True when every match of every upstream query was fetched, so
+            # the rows can be counted exactly once deduplicated and filtered.
+            complete = True
+            upstream_total = None
+            queries = 0
             seen_torrent_ids = set()
             try:
                 for site in sites:
                     terms_to_query = search_terms[:2] if not is_av_number else search_terms[:1]
-                    site_total_sum = 0
-                    has_site_total = False
                     for term in terms_to_query:
                         rows, site_total = self._fetch_rows(
                             keyword=term,
@@ -692,9 +734,11 @@ class DirectDownload(_PluginBase):
                             site=site,
                             type_key=type_key,
                         )
-                        if site_total is not None:
-                            site_total_sum += site_total
-                            has_site_total = True
+                        queries += 1
+                        if queries == 1:
+                            upstream_total = site_total
+                        if site_total is None or len(rows) < site_total:
+                            complete = False
                         for row in rows:
                             tid = self._string(row.get("id"))
                             if tid and tid in seen_torrent_ids:
@@ -704,18 +748,26 @@ class DirectDownload(_PluginBase):
                             fetched_rows.append(
                                 _FetchedRow(raw=dict(row), site_id=int(site["id"]))
                             )
-                    if has_site_total:
-                        totals.append(site_total_sum)
-                    else:
-                        all_totals_known = False
             except ValueError as error:
                 raise PluginApiError(400, "invalid_api_url", str(error)) from error
-            total = sum(totals) if all_totals_known else None
-            self._cache_put(cache_key, fetched_rows, total)
+            single_query = queries == 1
+            self._cache_put(
+                cache_key, fetched_rows, complete, single_query, upstream_total
+            )
 
         fetched_rows = self._sorted_rows(
             fetched_rows, request.sort, request.free_only
         )
+        if complete:
+            total = len(fetched_rows)
+        elif single_query and not request.free_only:
+            # A single query that was not fully fetched still has a usable
+            # match count; the free share of the unfetched matches is unknown.
+            total = upstream_total
+        else:
+            # The terms of an actress alias, or several sites, return the same
+            # torrents, so their match counts cannot be added up.
+            total = None
 
         session_id = uuid4().hex
         safe_items: List[SearchCandidate] = []
@@ -732,7 +784,7 @@ class DirectDownload(_PluginBase):
             candidate_id = uuid4().hex
             stored[candidate_id] = _StoredCandidate(
                 raw=dict(row),
-                site=dict(site),
+                site_id=fetched.site_id,
                 keyword=keyword,
                 resource_type=type_key,
             )
@@ -745,6 +797,7 @@ class DirectDownload(_PluginBase):
                 keyword=keyword,
                 candidates=stored,
                 resource_type=type_key,
+                sites=sites_by_id,
             )
 
         return SearchResponse(
@@ -764,13 +817,12 @@ class DirectDownload(_PluginBase):
         self._require_enabled()
         # The candidate carries the resource type, so the directory is resolved
         # after taking it. An unusable directory puts the candidate back.
-        stored = self._take_candidate(request.search_id, request.candidate_id)
+        stored, site = self._take_candidate(request.search_id, request.candidate_id)
         try:
             save_path = self._save_path(stored.resource_type)
         except ValueError as error:
             self._restore_candidate(request.search_id, request.candidate_id, stored)
             raise PluginApiError(400, "invalid_save_path", str(error)) from error
-        site = stored.site
         raw = stored.raw
         torrent_id = self._string(raw.get("id"))
         title = self._string(raw.get("name"))
@@ -940,8 +992,12 @@ class DirectDownload(_PluginBase):
         self,
         key: Tuple[Any, ...],
         rows: List[_FetchedRow],
-        total: Optional[int],
+        complete: bool,
+        single_query: bool,
+        upstream_total: Optional[int],
     ) -> None:
+        """Cache fetched rows with what is known about their match count."""
+
         with self._lock:
             now = time.time()
             expired = [
@@ -960,17 +1016,26 @@ class DirectDownload(_PluginBase):
                 "created_at": now,
                 "expires_at": now + SEARCH_CACHE_TTL_SECONDS,
                 "rows": rows,
-                "total": total,
+                "complete": complete,
+                "single_query": single_query,
+                "upstream_total": upstream_total,
             }
 
     def _throttle(self) -> None:
-        """Keep a minimum interval between upstream M-Team requests."""
+        """Keep a minimum interval between upstream M-Team requests.
+
+        The slot is reserved under the lock, but the waiting itself happens
+        without it, so submits and cache reads are not blocked meanwhile.
+        """
 
         with self._lock:
-            wait = self._last_upstream_at + MIN_REQUEST_INTERVAL_SECONDS - time.time()
-            if wait > 0:
-                time.sleep(wait)
-            self._last_upstream_at = time.time()
+            now = time.time()
+            wait = self._last_upstream_at + MIN_REQUEST_INTERVAL_SECONDS - now
+            self._last_upstream_at = max(
+                now, self._last_upstream_at + MIN_REQUEST_INTERVAL_SECONDS
+            )
+        if wait > 0:
+            time.sleep(wait)
 
     def _record_history(self, record: Dict[str, Any]) -> None:
         """Persist the newest-first submission history, never failing submits."""
@@ -1028,7 +1093,7 @@ class DirectDownload(_PluginBase):
         )
 
     def _download_path_options(self, current: Any = None) -> List[Dict[str, str]]:
-        """Build V2 form options from MoviePilot's configured download roots."""
+        """Build form options from MoviePilot's configured download roots."""
 
         options: List[Dict[str, str]] = [
             {"title": "使用 MoviePilot 默认下载目录", "value": ""}
@@ -1178,7 +1243,7 @@ class DirectDownload(_PluginBase):
         payload: Dict[str, Any],
         site: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """POST JSON through MoviePilot's V2 HTTP helper."""
+        """POST JSON through MoviePilot's HTTP helper."""
 
         response = RequestUtils(
             headers={
@@ -1292,8 +1357,12 @@ class DirectDownload(_PluginBase):
         self,
         search_id: str,
         candidate_id: str,
-    ) -> _StoredCandidate:
-        """Consume an opaque candidate exactly once after TTL validation."""
+    ) -> Tuple[_StoredCandidate, Dict[str, Any]]:
+        """Consume an opaque candidate exactly once after TTL validation.
+
+        Returns the candidate with its site context as captured at search
+        time; only that copy carries the credentials needed to download.
+        """
 
         with self._lock:
             self._purge_sessions()
@@ -1303,7 +1372,10 @@ class DirectDownload(_PluginBase):
             candidate = session.candidates.pop(candidate_id, None)
             if not candidate:
                 raise PluginApiError(404, "candidate_not_found", "搜索候选不存在或已提交")
-            return candidate
+            site = session.sites.get(candidate.site_id)
+            if site is None:
+                raise PluginApiError(404, "candidate_not_found", "搜索候选的站点信息已失效")
+            return candidate, site
 
     def _restore_candidate(
         self,

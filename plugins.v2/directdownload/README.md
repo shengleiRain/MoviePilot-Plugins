@@ -95,7 +95,10 @@ POST /api/v1/plugin/DirectDownload/submit
 GET  /api/v1/plugin/DirectDownload/types
 GET  /api/v1/plugin/DirectDownload/sites
 GET  /api/v1/plugin/DirectDownload/paths
+GET  /api/v1/plugin/DirectDownload/history
 ```
+
+所有接口在插件停用时都返回 409 `plugin_disabled`。
 
 `/search` 请求体：
 
@@ -108,6 +111,11 @@ GET  /api/v1/plugin/DirectDownload/paths
 - `max_pages`（1–5）：一次请求聚合多页并按资源 ID 去重
 - `sort`：`site` / `seeders` / `size` / `time` / `free_first`
 - `free_only`：只返回免费（下载系数为 0）的资源，候选含 `is_free` 标识
+- `site_ids`：可选，把这次搜索限定在插件已启用站点的一个子集里；包含未启用的
+  站点 ID 时返回 400 `invalid_site_selection`
+- 响应的 `total`：结果全部取回时，是去重并过滤后的准确条数；只取回一部分时，
+  单个上游查询仍给出站点的匹配总数，而 `free_only` 或别名扩展出多个查询时
+  为 `null`（重叠部分无法得知，不再把各查询的总数相加）
 - 相同关键词与类型的结果短时缓存 120 秒，对站点请求保持最小间隔
 
 响应带 `type` 与 `is_av_number`（仅成人类型的番号关键词为真）。搜索响应只
@@ -115,6 +123,9 @@ GET  /api/v1/plugin/DirectDownload/paths
 
 `/types` 返回每个类型的名称、搜索范围标签、当前生效的下载目录，以及目录
 配置无效时的原因（`save_path_error`）和是否使用默认目录（`uses_default_path`）。
+
+`/history` 按时间倒序返回最近 50 次提交的 `time` / `type` / `keyword` /
+`title` / `download_id` / `save_path`；插件详情页只展示其中最近 5 条。
 
 `/submit` 用 `/search` 返回的 `search_id` / `id` 提交，下载进入**搜索时所用
 类型**的目录。插件在 MoviePilot 进程内生成 `genDlToken` 凭据下载 URL 并通过

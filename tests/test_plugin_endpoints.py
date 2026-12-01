@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 import _harness as harness
@@ -629,3 +631,167 @@ def test_history_rows_show_the_resource_type(env):
         [{"time": "2026-01-01 00:00:00", "title": "OLD", "download_id": "x"}],
     )
     assert "｜OLD｜" in str(plugin.get_page())
+
+
+# ---- endpoint consistency -------------------------------------------------
+
+
+def test_sites_requires_the_plugin_to_be_enabled_like_the_other_endpoints(env):
+    module, _ = env
+    plugin = harness.make_plugin(module, {"enabled": False})
+
+    with pytest.raises(harness.HTTPException) as error:
+        plugin.sites()
+
+    assert error.value.status_code == 409
+    assert "[plugin_disabled]" in error.value.detail
+
+
+def test_history_lists_stored_submissions_newest_first(env):
+    module, plugin = env
+    plugin.save_data(
+        "submission_history",
+        [
+            {
+                "time": "2026-02-02 00:00:00",
+                "type": "music",
+                "keyword": "周杰伦",
+                "title": "NEW",
+                "download_id": "dl-2",
+                "save_path": "/downloads/music",
+            },
+            {"time": "2026-01-01 00:00:00", "title": "OLD", "download_id": "dl-1"},
+            {"time": 123, "title": "MALFORMED"},
+            "not-a-record",
+        ],
+    )
+
+    records = plugin.history()
+
+    assert [(record.title, record.type, record.download_id) for record in records] == [
+        ("NEW", "music", "dl-2"),
+        ("OLD", None, "dl-1"),
+    ]
+
+
+def test_history_requires_the_plugin_to_be_enabled(env):
+    module, _ = env
+    plugin = harness.make_plugin(module, {"enabled": False})
+
+    with pytest.raises(harness.HTTPException) as error:
+        plugin.history()
+
+    assert error.value.status_code == 409
+    assert "[plugin_disabled]" in error.value.detail
+
+
+def test_api_registers_every_documented_endpoint(env):
+    module, plugin = env
+
+    paths = [api["path"] for api in plugin.get_api()]
+
+    assert paths == ["/search", "/submit", "/types", "/sites", "/paths", "/history"]
+
+
+# ---- match count ----------------------------------------------------------
+
+# Both alias terms of 三上悠亚 are queried upstream; a torrent matching the
+# two of them is one result, whatever their match counts say.
+
+
+def test_search_total_counts_a_torrent_matched_by_several_terms_once(env):
+    module, plugin = env
+    row = harness.make_row(1)
+    _queue_search(harness.mteam_body([row], total=1), harness.mteam_body([row], total=1))
+
+    response = plugin.search(module.SearchRequest(keyword="三上悠亚"))
+
+    assert len(response.items) == 1
+    assert response.total == 1
+
+
+def test_search_total_is_unknown_when_overlapping_queries_are_partial(env):
+    module, plugin = env
+    rows = [harness.make_row(index) for index in range(1, 101)]
+    _queue_search(harness.mteam_body(rows, total=250), harness.mteam_body(rows, total=250))
+
+    response = plugin.search(module.SearchRequest(keyword="三上悠亚"))
+
+    assert len(response.items) == 100
+    assert response.total is None
+
+
+def test_search_total_of_a_single_partial_query_is_the_upstream_count(env):
+    module, plugin = env
+    rows = [harness.make_row(index) for index in range(1, 101)]
+    _queue_search(harness.mteam_body(rows, total=250))
+
+    response = plugin.search(module.SearchRequest(keyword="PRED-879"))
+
+    # Nothing overlaps, so the upstream count stays usable for paging.
+    assert response.total == 250
+
+
+def test_search_total_reflects_the_free_filter(env):
+    module, plugin = env
+    rows = [harness.make_row(1, discount=""), harness.make_row(2, discount="FREE")]
+    _queue_search(harness.mteam_body(rows, total=2))
+    # Everything was fetched, so the filtered count is exact.
+    assert plugin.search(module.SearchRequest(keyword="PRED-879", free_only=True)).total == 1
+
+    partial = [harness.make_row(index, discount="") for index in range(1, 101)]
+    _queue_search(harness.mteam_body(partial, total=250))
+    # How many of the unfetched 150 matches are free is unknown.
+    assert plugin.search(module.SearchRequest(keyword="ABP-123", free_only=True)).total is None
+
+
+def test_search_total_survives_the_cache_and_follows_the_filter(env):
+    module, plugin = env
+    rows = [harness.make_row(1, discount=""), harness.make_row(2, discount="FREE")]
+    _queue_search(harness.mteam_body(rows, total=2))
+
+    assert plugin.search(module.SearchRequest(keyword="PRED-879")).total == 2
+    # Served from the cache: the count must follow the filter of this request.
+    assert plugin.search(module.SearchRequest(keyword="PRED-879", free_only=True)).total == 1
+    assert len(harness.RequestUtils.calls) == 1
+
+
+# ---- sessions and throttle ------------------------------------------------
+
+
+def test_session_keeps_one_site_snapshot_instead_of_one_copy_per_candidate(env):
+    module, plugin = env
+    rows = [harness.make_row(index) for index in range(1, 4)]
+    _queue_search(harness.mteam_body(rows, total=3))
+
+    response = plugin.search(module.SearchRequest(keyword="PRED-879"))
+
+    session = module.DirectDownload._sessions[response.search_id]
+    assert set(session.sites) == {1}
+    assert session.sites[1]["apikey"] == "site-api-key"
+    assert [candidate.site_id for candidate in session.candidates.values()] == [1, 1, 1]
+    # The site context, credentials included, lives on the session alone.
+    assert all(not hasattr(candidate, "site") for candidate in session.candidates.values())
+
+
+def test_throttle_waits_without_holding_the_lock(env):
+    module, plugin = env
+    module.MIN_REQUEST_INTERVAL_SECONDS = 0.6
+    plugin._throttle()  # takes the first slot
+    waiting = threading.Event()
+
+    def throttled_again():
+        waiting.set()
+        plugin._throttle()
+
+    waiter = threading.Thread(target=throttled_again, daemon=True)
+    waiter.start()
+    assert waiting.wait(2)
+
+    # The waiter sleeps until its slot; the lock must stay free meanwhile.
+    acquired = plugin._lock.acquire(timeout=0.2)
+    if acquired:
+        plugin._lock.release()
+    waiter.join(timeout=5)
+
+    assert acquired and not waiter.is_alive()

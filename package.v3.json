@@ -3,13 +3,14 @@
     "name": "免识别下载",
     "description": "搜索 M-Team 指定类型的资源并跳过媒体识别直接提交 MoviePilot 下载；成人、音乐、其他三类可分别设置下载目录。由「M-Team 成人区番号搜索」改名而来。",
     "labels": "资源搜索,M-Team,下载",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "icon": "Moviepilot_A.png",
     "author": "PrivateFilm",
     "level": 2,
     "system_version": ">=3.0.0",
     "release": true,
     "history": {
+      "v2.1.0": "同步 V2 1.1.0：/sites 在插件停用时与其他接口一致返回 409；/search 的 total 改为准确值——结果全部取回时是去重并过滤后的条数，free_only 或别名扩展出多个查询而无法得知时为 null；新增 GET /history 读取最近 50 次提交；对站点的限流等待不再占用内部锁。",
       "v2.0.0": "同步 V2：由「M-Team 成人区番号搜索」（2.3.0）改名并泛化：支持成人、音乐、其他三类资源的不经识别下载，每类可单独设置下载目录；/search 新增 type 参数（缺省仍为成人），新增 /types 接口。成人类型的搜索与提交行为与原插件一致，需重新安装并选择下载目录。"
     }
   }

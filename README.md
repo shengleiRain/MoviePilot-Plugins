@@ -4,8 +4,8 @@
 结构对齐的第三方插件市场仓库，供 MoviePilot 通过 `PLUGIN_MARKET` 安装。
 仓库内有两个插件：
 
-- **`DirectDownload`（免识别下载）**：同时提供 **MoviePilot V2（`1.0.0`）**
-  与 **MoviePilot V3（`2.0.0`）** 两个实现。插件通过独立的 API 按资源类型
+- **`DirectDownload`（免识别下载）**：同时提供 **MoviePilot V2（`1.1.0`）**
+  与 **MoviePilot V3（`2.1.0`）** 两个实现。插件通过独立的 API 按资源类型
   （成人 / 音乐 / 其他）搜索 M-Team，并**不经媒体识别**把下载直接提交到该
   类型的目录；不修改 MoviePilot 内置的正常电影/电视剧搜索。它由
   `MTeamAdultSearch`（M-Team 成人区番号搜索）改名泛化而来，成人类型的行为
@@ -23,18 +23,20 @@ plugins.v3/directdownload/      # 免识别下载 · V3 实现（SDK 导入，�
 plugins.v2/p123sync/            # 123云盘同步 · V2 实现（含 Vue 前端）
 frontend.v2/p123sync/           # P123Sync 的 Vue 前端源码
 icons/Moviepilot_A.png          # 插件图标（取自官方仓库）
-tests/                          # V2/V3 契约测试、宿主桩端点测试、contracts.py 一致性守护
+tests/                          # V2/V3 契约测试、宿主桩端点测试、两版实现一致性守护
 .github/scripts/                # 官方版本门禁脚本 check_plugin_versions.py
 ```
 
 免识别下载的两个实现按官方市场规则各自自包含（市场按整目录下发），共享的
 纯逻辑 `contracts.py`（资源类型与搜索范围、番号归一化、M-Team 请求体、
 genDlToken 凭据封装）在两个目录中各存一份，由
-`tests/test_contracts_parity.py` 守护字节级一致。
+`tests/test_contracts_parity.py` 守护字节级一致。两份 `__init__.py` 只允许在
+模块文档字符串、宿主导入、版本号和通知枚举名四处不同，由
+`tests/test_plugin_parity.py` 守护，因此在一版里修的问题不会漏掉另一版。
 
 MoviePilot 安装时会按宿主版本自动选择：V2 宿主读 `package.v2.json` +
 `plugins.v2/`；V3 宿主读 `package.v3.json` + `plugins.v3/`。V3 版本号按
-官方规则相对 V2 版本做大版本跃迁（`1.0.0` → `2.0.0`）。
+官方规则相对 V2 版本做大版本跃迁（`1.1.0` → `2.1.0`）。
 
 ## 安装
 
@@ -92,7 +94,10 @@ POST /api/v1/plugin/DirectDownload/submit
 GET  /api/v1/plugin/DirectDownload/types
 GET  /api/v1/plugin/DirectDownload/sites
 GET  /api/v1/plugin/DirectDownload/paths
+GET  /api/v1/plugin/DirectDownload/history
 ```
+
+所有接口在插件停用时都返回 409 `plugin_disabled`。
 
 `/search` 请求体：
 
@@ -109,9 +114,13 @@ GET  /api/v1/plugin/DirectDownload/paths
 - `sort`：`site`（站点原始顺序）/ `seeders` / `size` / `time` / `free_first`
   （免费优先，其余保持站点顺序）
 - `free_only`：只返回免费（下载系数为 0）的资源，候选含 `is_free` 标识
+- `site_ids`：可选，把这次搜索限定在插件已启用站点的一个子集里
+- `total`：结果全部取回时是去重并过滤后的准确条数；只取回一部分时，单个上游
+  查询仍给出站点的匹配总数，`free_only` 或别名扩展出多个查询时为 `null`
 - 相同关键词与类型的结果短时缓存 120 秒，对站点请求保持最小间隔，避免频繁触发
 
-`/types` 返回每个类型的名称、搜索范围、当前生效的下载目录与配置问题。
+`/types` 返回每个类型的名称、搜索范围、当前生效的下载目录与配置问题；
+`/history` 按时间倒序返回最近 50 次提交。
 
 `/submit` 用 `/search` 返回的 `search_id` / `id` 提交，插件在 MoviePilot
 进程内生成 `genDlToken` 凭据下载 URL 并通过宿主下载链创建任务，下载进入
