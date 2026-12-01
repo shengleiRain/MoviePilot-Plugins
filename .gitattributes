@@ -1,3 +1,6 @@
 # The committed frontend bundle is compared byte for byte with a fresh build
 # in CI; never convert its line endings on checkout (core.autocrlf would).
 plugins.v2/p123sync/dist/** -text
+# Vue scope ids are hashed from the raw source bytes: a CRLF checkout
+# builds different chunks than CI (LF), so the frontend sources are always LF.
+frontend.v2/p123sync/src/** text eol=lf

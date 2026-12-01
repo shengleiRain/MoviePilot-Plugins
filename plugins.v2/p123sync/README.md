@@ -78,7 +78,9 @@
 并检查 `remoteEntry.js` 引用的文件都存在。更新版本时使用新的资源目录，避免旧入口被缓存；
 只保留当前版本的目录，旧目录一并删除（MoviePilot 按整目录下发插件）。
 构建可以逐字节复现，CI 会重新构建并与已提交的 bundle 比较，源码改了而 bundle 没重建会使
-检查失败；本地也可以手动运行
+检查失败。Vue 组件的作用域 ID 按源码字节计算，换行不同就会构建出不同的资源，所以
+`.gitattributes` 把 `frontend.v2/p123sync/src` 固定为 LF 检出，Windows 与 CI 的构建才一致。
+本地也可以手动运行
 `python .github/scripts/check_p123sync_frontend_bundle.py frontend.v2/p123sync/dist/assets`。
 从仓库根目录执行 `python .github/scripts/package_p123sync_release.py <输出路径>`，
 将生成的 `p123sync_v<版本>.zip` 发布到对应 `P123Sync_v<版本>` Release。

@@ -1,7 +1,7 @@
 # Fixed to a commit of the fork this plugin was developed against (main pointed
-# here when 1.8.0 was built). A branch ref would let any upstream change break
-# every fresh install, so upgrades are deliberate: move the commit below and
-# re-run the tests. tests/v2/p123sync/test_p123client_contract.py checks the
-# methods this plugin calls against the installed version.
+# here when this pin was introduced). A branch ref would let any upstream change
+# break every fresh install, so upgrades are deliberate: move the commit below
+# and re-run the tests. tests/v2/p123sync/test_p123client_contract.py checks
+# the methods this plugin calls against the installed version.
 p123client @ https://github.com/jdzjy/p123client/archive/5170035c750598015b35c5ab80afceb0de60f321.zip
 httpx[http2]
