@@ -154,7 +154,8 @@ python .github/scripts/check_plugin_versions.py package.v2.json package.v3.json
 
 P123Sync 前端（`frontend.v2/p123sync`）：`npm ci && npm test && npm run build`，然后在仓库根目录运行
 `python .github/scripts/check_p123sync_frontend_bundle.py frontend.v2/p123sync/dist/assets`，
-确认已提交的 bundle 与当前源码的构建逐字节一致（CI 会做同样的检查）。
+确认已提交的 bundle 与当前源码的构建一致（CI 会做同样的检查；JavaScript 文件逐字节相同，
+或仅压缩器分配的局部变量名不同也算一致）。
 
 `tests/v2/p123sync/test_p123client_contract.py` 对照真实安装的 `p123client` 检查插件调用的
 方法签名；本机没装这个库时该文件会被跳过，CI 会按 `requirements.txt` 里固定的版本安装后再跑。
