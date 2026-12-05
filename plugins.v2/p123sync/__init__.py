@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -113,7 +115,7 @@ class P123Sync(_PluginBase):
     plugin_name = "123云盘同步"
     plugin_desc = "本地目录同步到123云盘：支持手动、目录监控及下载器监控，大小一致快速跳过、可选MD5严格校验、安全覆盖与中断恢复。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.8.1"
+    plugin_version = "1.8.2"
     plugin_author = "PrivateFilm"
     author_url = "https://github.com/shengleiRain"
     plugin_config_prefix = "p123sync_"
@@ -154,6 +156,11 @@ class P123Sync(_PluginBase):
         self._monitor_status: Dict[str, Dict[str, Any]] = {}
         self._last_fail_notify: Optional[tuple] = None
         self._download_chain = None
+        # 种子核对走 MoviePilot 的下载器链路：大做种库（数千种子）上
+        # Transmission 的重查询会被拖到十几秒甚至挂死，绝不能让它占住 API
+        # 线程——单飞 + 超时后立即按「下载器繁忙」应答。
+        self._torrent_probe_lock = threading.Lock()
+        self.TORRENT_PROBE_TIMEOUT_S = 12
 
     # ------------------------------------------------------------ lifecycle
 
@@ -523,7 +530,7 @@ class P123Sync(_PluginBase):
     @staticmethod
     def get_render_mode() -> Tuple[str, Optional[str]]:
         """Vue federated frontend with a versioned asset directory."""
-        return "vue", "dist/v1_8_1"
+        return "vue", "dist/v1_8_2"
 
     def get_dashboard(self, key: str = "", user_agent: str = None) -> Tuple[dict, dict, None]:
         """Register the federated Dashboard with the MoviePilot host."""
@@ -608,15 +615,47 @@ class P123Sync(_PluginBase):
         result = status_for_files(request.files, pairs, passport, enabled,
                                   journal, journal_error, snapshot, monitor)
         if request.torrents:
-            try:
-                chain, query_status = self._get_download_monitor()
-                result['torrents'] = status_for_torrents(
-                    request.torrents, pairs, passport, enabled, journal, journal_error,
-                    snapshot, monitor, chain, query_status)
-            except Exception:
-                result['torrents'] = [{'id': item.id, 'state': 'unknown', 'progress': None,
-                    'filesTotal': 0, 'filesSynced': 0,
-                    'detail': '下载器文件清单不可用，暂无法核对原文件同步'} for item in request.torrents]
+            # 默认按「核对仍在进行」应答：拿到锁才发起真实查询，上一轮未
+            # 结束时直接把占位返回，查询线程永远不占 API 线程池的等待时间。
+            result['torrents'] = [{'id': item.id, 'state': 'unknown', 'progress': None,
+                'filesTotal': 0, 'filesSynced': 0,
+                'detail': '下载器核对仍在进行，稍后自动恢复'} for item in request.torrents]
+            if self._torrent_probe_lock.acquire(blocking=False):
+                # False 哨兵：worker 内查询抛错（下载器不可用等）；None 只会
+                # 出现在主线程等超时的路径上。
+                def _probe():
+                    try:
+                        chain, query_status = self._get_download_monitor()
+                        return status_for_torrents(
+                            request.torrents, pairs, passport, enabled, journal,
+                            journal_error, snapshot, monitor, chain, query_status)
+                    except Exception:
+                        return False
+                    finally:
+                        # 锁随 worker 释放：超时后查询线程仍在后台跑完（结果
+                        # 丢弃），期间后续请求全部拿到占位，不再叠加线程。
+                        self._torrent_probe_lock.release()
+                probe = ThreadPoolExecutor(max_workers=1)
+                try:
+                    outcome = probe.submit(_probe).result(
+                        timeout=self.TORRENT_PROBE_TIMEOUT_S)
+                except FuturesTimeoutError:
+                    outcome = None
+                except Exception:
+                    outcome = False
+                    self._torrent_probe_lock.release()
+                finally:
+                    probe.shutdown(wait=False, cancel_futures=True)
+                if outcome is None:
+                    result['torrents'] = [{'id': item.id, 'state': 'unknown', 'progress': None,
+                        'filesTotal': 0, 'filesSynced': 0,
+                        'detail': '下载器繁忙，原文件核对暂未完成，稍后自动恢复'} for item in request.torrents]
+                elif outcome is False:
+                    result['torrents'] = [{'id': item.id, 'state': 'unknown', 'progress': None,
+                        'filesTotal': 0, 'filesSynced': 0,
+                        'detail': '下载器文件清单不可用，暂无法核对原文件同步'} for item in request.torrents]
+                else:
+                    result['torrents'] = outcome
         else:
             result['torrents'] = []
         return result

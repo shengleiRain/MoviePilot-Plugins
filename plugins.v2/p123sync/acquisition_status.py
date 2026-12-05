@@ -108,7 +108,18 @@ def status_for_files(files, pairs, passport, enabled, journal, journal_error,
 def status_for_torrents(requests, pairs, passport, enabled, journal, journal_error,
                         snapshot, monitors, chain, query_status):
     """Resolve exact selected files through the downloader, never by title."""
-    torrents = chain.list_torrents(status=query_status, include_all_tags=True)
+    hashes = list(dict.fromkeys(
+        str(request.hash).strip().lower()
+        for request in requests
+        if str(request.hash or '').strip()
+    ))
+    if not hashes:
+        return []
+    torrents = chain.list_torrents(
+        status=query_status,
+        hashs=hashes,
+        include_all_tags=True,
+    )
     if torrents is None:
         raise RuntimeError('下载器不可用')
     result = []

@@ -77,7 +77,9 @@ def test_torrent_file_list_tracks_raw_sync_without_assuming_partial_files_comple
         sync_scope=plugin_module.scope_for(pair, 'account'), state='done')])
     class Chain:
         files = [{'name': 'film.mkv', 'selected': True, 'size': 4, 'completed': 4}]
+        seen_kwargs = None
         def list_torrents(self, **kwargs):
+            self.seen_kwargs = kwargs
             return [{'hash': 'ABC', 'downloader': 'qb', 'save_path': str(folder)}]
         def torrent_files(self, **kwargs):
             return self.files
@@ -87,6 +89,7 @@ def test_torrent_file_list_tracks_raw_sync_without_assuming_partial_files_comple
         return mod.status_for_torrents([req], [pair], 'account', True, journal, None,
                                        {'files': [], 'running': False}, {}, chain, 'all')[0]
     assert query()['state'] == 'synced'
+    assert chain.seen_kwargs == {'status': 'all', 'hashs': ['abc'], 'include_all_tags': True}
     assert query()['filesTotal'] == query()['filesSynced'] == 1
     chain.files.append({'name': 'episode2.mkv', 'selected': True, 'size': 10, 'completed': 3})
     assert query()['state'] == 'unknown'

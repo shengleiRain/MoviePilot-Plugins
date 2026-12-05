@@ -88,8 +88,8 @@ def test_root_source_is_preserved(plugin_module):
 
 def test_versioned_frontend_and_dashboard_registration(plugin_module):
     plugin = plugin_module.P123Sync()
-    assert plugin.plugin_version == '1.8.1'
-    assert plugin.get_render_mode() == ('vue', 'dist/v1_8_1')
+    assert plugin.plugin_version == '1.8.2'
+    assert plugin.get_render_mode() == ('vue', 'dist/v1_8_2')
     assert plugin.get_dashboard() == ({'cols': 12, 'md': 6}, {'border': False}, None)
 
 

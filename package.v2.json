@@ -19,7 +19,7 @@
     "name": "123云盘同步",
     "description": "本地目录单向同步到123云盘：大小一致快速跳过、可选MD5严格校验、安全覆盖与中断恢复，支持手动同步、目录监控、下载器监控和定时任务。",
     "labels": "123云盘,同步,存储",
-    "version": "1.8.1",
+    "version": "1.8.2",
     "icon": "Moviepilot_A.png",
     "author": "PrivateFilm",
     "level": 1,
